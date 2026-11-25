@@ -131,7 +131,7 @@ npx.cmd wrangler secret put GOOGLE_SA_KEY < "C:\Users\vadek\Desktop\DONT TOUCH\<
 ## Оновлення
 
 ```powershell
-npm test                 # ~200 тестів, без мережі
+npm test                 # ~150 тестів, без мережі
 npm run typecheck
 npm run deploy
 ```
@@ -226,13 +226,12 @@ src/
   flow.ts       спільні типи, журнал (/log)
   reminders.ts  виконання нагадувань/зведень, «Прийшов / Не прийшов»
   notify.ts     «що надіслати зараз» — чиста функція
-  parse.ts      розбір полів (дата / ПК / час), які адмін вводить у відповідь на запит бота
-  check.ts      перевірка чернетки                     card.ts  тексти і кнопки
+  card.ts       тексти і кнопки
   bookings.ts   рядки таблиці, групи ПК, накладки, статус «як K»
   hours.ts      години роботи (як Sched_S/Sched_E таблиці)   time.ts  серійні дати, Europe/Warsaw
-  views.ts      «Сьогодні / Завтра / Вільні / Пошук»
+  views.ts      броні для показу, зведення дня, публічна доступність
   sheet.ts      Google Sheets: batchGet, запис під замком, пошук за ID   google.ts  JWT RS256
-  store.ts, db.ts  D1: картки, запити, журнал, кеш, замок
+  store.ts, db.ts  D1: гілка, запити, журнал, броні клієнтів, кроки адміна, кеш, замок
 migrations/     схема D1
 test/           Vitest (без мережі); test/live — жива перевірка на таблиці
 scripts/        call.mjs (службові маршрути з секретом), put-secret.mjs, devvars-key.mjs

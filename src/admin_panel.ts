@@ -143,7 +143,6 @@ async function askText(c: Ctx, text: string, placeholder: string, field: string,
   await createPrompt(c.d.db, { chat_id: c.chatId, message_id: sent.message_id, card_id: ref, field, user_id: c.user.id });
 }
 
-const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const MONTHS = ["Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень", "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"];
 const endLabel = (end: number) => (end % MIN_PER_DAY === 0 ? "24:00" : formatHHMM(end));
 const zoneOf = (pcs: number[], s: Settings) => [...new Set(pcs.map((pc) => (s.zones[pc] ?? "").trim()).filter(Boolean))].join(" + ");

@@ -1,20 +1,10 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { checkBlock, durationLabel, fieldsBlock, pcsLabel } from "../src/card";
-import { evaluate } from "../src/check";
-import { parseSchedule } from "../src/hours";
-import { emptyDraft } from "../src/parse";
-import { parseBookingRows } from "../src/bookings";
-import { dateToSerial } from "../src/time";
-import { CLUB_HOURS_ROWS, PC_LIST, fakeD1, sheetRow } from "./helpers";
+import { durationLabel, pcsLabel } from "../src/card";
+import { PC_LIST, fakeD1 } from "./helpers";
 
-const TODAY = dateToSerial(2026, 11, 19);
-const FRI = TODAY + 1;
-const schedule = parseSchedule(CLUB_HOURS_ROWS);
-const settings = { pcList: PC_LIST, zones: { 18: "Stream", 12: "Regular" } as Record<number, string>, schedule };
-
-describe("текст картки", () => {
+describe("тексти", () => {
   it("ПК: діапазон, несуміжні, змішані", () => {
     expect(pcsLabel([12, 13, 14, 15, 16, 17], PC_LIST)).toBe("ПК 12–17 (6 ПК)");
     expect(pcsLabel([12, 14, 16], PC_LIST)).toBe("ПК 12, 14, 16 (3 ПК)");
@@ -25,28 +15,6 @@ describe("текст картки", () => {
     expect(durationLabel(420)).toBe("7 год");
     expect(durationLabel(150)).toBe("2 год 30 хв");
     expect(durationLabel(30)).toBe("30 хв");
-  });
-  it("як у SPEC.md: дата, ПК із зоною, нічний час «(до сб)», ім'я · контакт, примітка", () => {
-    const d = { ...emptyDraft(), date: FRI, pcs: [12, 13, 14, 15, 16, 17], from: 1140, to: 120, name: "Vova", contact: "tg", note: "<день> народження" };
-    expect(fieldsBlock(d, settings)).toEqual([
-      "📅 Пт 20.11.2026",
-      "💻 ПК 12–17 (6 ПК) · Regular",
-      "🕒 19:00 – 02:00 (до сб) · 7 год",
-      "👤 Vova · tg",
-      "📝 &lt;день&gt; народження",
-    ]);
-  });
-  it("накладка з групою, поза годинами, минуле, підказки", () => {
-    const rows = parseBookingRows([sheetRow({ date: FRI, b: 12, c: 17, from: "18:00", to: "22:00", name: "Дмитро" })]);
-    const d = { ...emptyDraft(), date: FRI, pcs: [14, 15], from: 600, to: 1200, name: "Ян", hints: ["перевірте дату"] };
-    const c = evaluate(d, rows, schedule, (FRI + 1) * 1440);
-    expect(checkBlock(d, c, settings)).toEqual([
-      "⚠ <b>Накладка</b>",
-      "ПК 14, 15 зайняті: Дмитро (група ПК 12–17) 18:00–22:00",
-      "⏰ Поза годинами роботи (пт 12:00–06:00)",
-      "🕓 Цей час уже минув",
-      "ℹ️ перевірте дату",
-    ]);
   });
 });
 

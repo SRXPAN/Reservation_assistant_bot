@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseBookingRows, toPublicBusySlots } from "../src/bookings";
 import { parseSchedule } from "../src/hours";
 import { dateToSerial } from "../src/time";
-import { businessDay, countLabel, dayView, freeNowView, publicAvailabilityView, searchView, statusMark, toEntries } from "../src/views";
+import { businessDay, countLabel, dayView, publicAvailabilityView, statusMark, toEntries } from "../src/views";
 import { CLUB_HOURS_ROWS, PC_LIST, sheetRow } from "./helpers";
 
 const schedule = parseSchedule(CLUB_HOURS_ROWS);
@@ -79,47 +79,6 @@ describe("Сьогодні / Завтра", () => {
 
   it("порожній день", () => {
     expect(dayView(entries, s, SAT + 1, "Завтра")).toContain("Бронювань немає.");
-  });
-});
-
-describe("Вільні зараз", () => {
-  it("пт 18:30: хто зайнятий і до котрої, хто вільний і до котрої", () => {
-    const text = freeNowView(entries, s, at(FRI, 18, 30));
-    expect(text).toContain("🟢 <b>Вільні зараз</b> · пт 20.11 18:30");
-    expect(text).toContain("• ПК 1–6, 8–11, 19–29 — до закриття (06:00)");
-    expect(text).toContain("• ПК 7 — до 01:00 (далі Нічний)");
-    expect(text).toContain("🔴 <b>Зайняті</b>");
-    expect(text).toContain("• ПК 12–13, 15–17 — до 22:00 · Дмитро");
-    // ПК 14: Дмитро до 22:00, а Ліза — з 21:00 (накладка) → зайнятий до 23:00.
-    expect(text).toContain("• ПК 14 — до 23:00 · Дмитро, Ліза");
-    expect(text).toContain("• ПК 18 — до 19:00 · Андрій");
-  });
-
-  it("нічна бронь через північ: «(наст. дня)»", () => {
-    const text = freeNowView(entries, s, at(SAT, 2));
-    expect(text).toContain("• ПК 7 — до 03:00 · Нічний");
-    const late = freeNowView(toEntries(parseBookingRows([sheetRow({ date: FRI, b: 5, from: "22:00", to: "02:00", name: "Макс" })]), PC_LIST), s, at(FRI, 23));
-    expect(late).toContain("• ПК 5 — до 02:00 (наст. дня) · Макс");
-  });
-
-  it("клуб зачинений", () => {
-    expect(freeNowView(entries, s, at(SAT, 8))).toBe("🔒 Клуб зараз зачинений. Відкриття: сб 21.11 о 12:00.");
-  });
-});
-
-describe("Пошук", () => {
-  const now = at(FRI, 12);
-  it("за ім'ям без урахування регістру: майбутні й минулі окремо", () => {
-    const text = searchView(entries, s, "андрій", now);
-    expect(text).toContain("Майбутні:\nпт 20.11 16:00–19:00 · ПК 18 · Андрій");
-    expect(text).toContain("Минулі (останні):\nчт 12.11 14:00–15:00 · ПК 2 · Андрій");
-  });
-  it("за частиною телефону (цифри без пробілів)", () => {
-    expect(searchView(entries, s, "501234", now)).toContain("Андрій");
-    expect(searchView(entries, s, "insta", now)).toContain("ПК 1, 3 (2 ПК) · Ян");
-  });
-  it("нічого не знайдено; HTML екранується", () => {
-    expect(searchView(entries, s, "<Петро>", now)).toBe("🔎 <b>Пошук «&lt;Петро&gt;»</b>\n\nНічого не знайдено.");
   });
 });
 

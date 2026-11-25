@@ -156,8 +156,6 @@ function dmClick(data: string, messageId: number, opts: { from?: number } = {}) 
 
 const last = (method: string) => [...calls].reverse().find((c) => c.method === method)!;
 const toasts = () => calls.filter((c) => c.method === "answerCallbackQuery").map((c) => c.payload.text);
-/** Останній текст картки (edit або send). */
-const cardText = () => [...calls].reverse().find((c) => c.method === "editMessageText" || c.method === "sendMessage")!.payload.text as string;
 const buttons = (c: Call) => (c.payload.reply_markup?.inline_keyboard ?? []).flat().map((b: any) => b.callback_data ?? b.url);
 const sentTo = (chatId: number) => calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === chatId);
 
