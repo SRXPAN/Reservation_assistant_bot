@@ -27,6 +27,7 @@ describe("міграції", () => {
       "0004_reminders.sql",
       "0005_client_bookings.sql",
       "0006_admins.sql",
+      "0007_user_langs.sql",
     ]);
     expect(() => fakeD1()).not.toThrow();
   });

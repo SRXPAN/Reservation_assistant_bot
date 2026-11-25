@@ -33,8 +33,10 @@ import {
   clientTimeKeyboard,
   clientWelcomeText,
   clientZoneKeyboard,
+  dateLabel,
   durationLabel,
   esc,
+  languageKeyboard,
   pcsLabel,
   type ClientConfirmView,
   type Keyboard,
@@ -44,6 +46,7 @@ import { deepLink } from "./config";
 import { LockBusyError } from "./db";
 import type { CallbackResult, Deps } from "./flow";
 import { windowOf } from "./hours";
+import { LANG_BUTTON, LANGS, chooseLang, isLang, tr, type Dict, type Lang } from "./i18n";
 import { safeError } from "./log";
 import { clientReminderKeyboard, onClientReminderConfirm } from "./reminders";
 import {
@@ -78,7 +81,6 @@ import { businessDay, publicAvailabilityView } from "./views";
 export const MAX_CLIENT_BOOKINGS = 2;
 export const MAX_CLIENT_PCS = 5;
 export const CLIENT_NOTE = "клієнт через бот";
-export const NEUTRAL_BOOKING_ERROR = "Бронь недоступна.";
 
 export interface ClientUser {
   id: number;
@@ -86,7 +88,12 @@ export interface ClientUser {
   last_name?: string;
   username?: string;
   displayName: string;
+  /** Мова інтерфейсу клієнта (uk / pl / en / ru). */
+  lang: Lang;
 }
+
+/** Достатньо для кроків майстра: хто і якою мовою. */
+type U = Pick<ClientUser, "id" | "lang">;
 
 type Answer = (r: CallbackResult) => Promise<void>;
 
@@ -157,18 +164,19 @@ export async function notifyAdmins(d: Deps, text: string, reply_markup?: Keyboar
     .catch((err) => console.error("Сповіщення адміну", safeError(err)));
 }
 
-function headerSummary(data: ClientWizardData, pcList: number[]): string {
+function headerSummary(data: ClientWizardData, pcList: number[], lang: Lang): string {
+  const t = tr(lang);
   const lines: string[] = [];
-  if (data.daySerial !== undefined) lines.push(`📅 <b>Дата:</b> ${formatDate(data.daySerial)}`);
-  if (data.zone) lines.push(`💻 <b>Зона:</b> ${esc(data.zone)}${data.count ? ` · ${data.count} ПК` : ""}`);
-  if (data.preferredPcs?.length) lines.push(`🔢 <b>Обрані ПК:</b> ${pcsLabel(data.preferredPcs, pcList)}`);
+  if (data.daySerial !== undefined) lines.push(`📅 <b>${t.hDate}:</b> ${dateLabel(data.daySerial, lang)}`);
+  if (data.zone) lines.push(`💻 <b>${t.hZone}:</b> ${esc(data.zone)}${data.count ? ` · ${t.countBtn(data.count)}` : ""}`);
+  if (data.preferredPcs?.length) lines.push(`🔢 <b>${t.hPicked}:</b> ${pcsLabel(data.preferredPcs, pcList, lang)}`);
   if (data.startAbs !== undefined) {
     if (data.durationMin) {
       const endAbs = data.startAbs + data.durationMin;
       const endStr = endAbs % MIN_PER_DAY === 0 ? "24:00" : formatHHMM(endAbs);
-      lines.push(`🕒 <b>Час:</b> ${formatHHMM(data.startAbs)} – ${endStr} (${durationLabel(data.durationMin)})`);
+      lines.push(`🕒 <b>${t.hTime}:</b> ${formatHHMM(data.startAbs)} – ${endStr} (${durationLabel(data.durationMin, lang)})`);
     } else {
-      lines.push(`🕒 <b>Початок:</b> ${formatHHMM(data.startAbs)}`);
+      lines.push(`🕒 <b>${t.hStart}:</b> ${formatHHMM(data.startAbs)}`);
     }
   }
   return lines.join("\n");
@@ -176,57 +184,61 @@ function headerSummary(data: ClientWizardData, pcList: number[]): string {
 
 /* ───────────── відображення кроків майстра (виключно PublicSlotSummary) ───────────── */
 
-async function showDateStep(d: Deps, chatId: number, msgId: number, userId: number, data: ClientWizardData, settings: Settings) {
+async function showDateStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
   const at = nowMin(d);
   const calToday = zonedNow(tz(d), now(d)).serial;
   const bizToday = businessDay(settings.schedule, at);
-  await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "date", data });
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "date", data });
   await editWizard(
     d,
     chatId,
     msgId,
-    "📅 <b>Крок 1/6 · Оберіть дату</b>\n\nОберіть день бронювання з найближчих 7 днів:",
-    clientDateKeyboard(bizToday, calToday, settings.schedule),
+    t.step1,
+    clientDateKeyboard(bizToday, calToday, settings.schedule, "c", [], user.lang),
   );
 }
 
-async function showZoneStep(d: Deps, chatId: number, msgId: number, userId: number, data: ClientWizardData, settings: Settings) {
+async function showZoneStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
   const zones = availableZones(settings.pcList, settings.zones);
-  await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "zone", data });
-  const head = headerSummary(data, settings.pcList);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "zone", data });
+  const head = headerSummary(data, settings.pcList, user.lang);
   await editWizard(
     d,
     chatId,
     msgId,
-    `${head}\n\n💻 <b>Крок 2/6 · Оберіть ігрову зону</b>`,
-    clientZoneKeyboard(zones),
+    `${head}\n\n${t.step2}`,
+    clientZoneKeyboard(zones, "c", user.lang),
   );
 }
 
-async function showCountStep(d: Deps, chatId: number, msgId: number, userId: number, data: ClientWizardData, settings: Settings) {
+async function showCountStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
   const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
-  await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "count", data });
-  const head = headerSummary({ ...data, count: undefined, preferredPcs: undefined }, settings.pcList);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "count", data });
+  const head = headerSummary({ ...data, count: undefined, preferredPcs: undefined }, settings.pcList, user.lang);
   await editWizard(
     d,
     chatId,
     msgId,
-    `${head}\n\n👥 <b>Кількість ПК</b>\nОберіть скільки комп'ютерів потрібно (автоматично підберемо суміжні) або вкажіть конкретні номери:`,
-    clientCountKeyboard(zPcs.length, MAX_CLIENT_PCS),
+    `${head}\n\n${t.countTitle}`,
+    clientCountKeyboard(zPcs.length, MAX_CLIENT_PCS, "c", true, user.lang),
   );
 }
 
-async function showPickPcsStep(d: Deps, chatId: number, msgId: number, userId: number, data: ClientWizardData, settings: Settings) {
+async function showPickPcsStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
   const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
   const selected = data.pickedPcs ?? [];
-  await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "pick_pcs", data });
-  const head = headerSummary({ ...data, count: undefined, preferredPcs: undefined }, settings.pcList);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "pick_pcs", data });
+  const head = headerSummary({ ...data, count: undefined, preferredPcs: undefined }, settings.pcList, user.lang);
   await editWizard(
     d,
     chatId,
     msgId,
-    `${head}\n\n🔢 <b>Оберіть конкретні номери ПК</b> (від 1 до ${MAX_CLIENT_PCS}):`,
-    clientPickPcsKeyboard(zPcs, selected),
+    `${head}\n\n${t.pickTitle(MAX_CLIENT_PCS)}`,
+    clientPickPcsKeyboard(zPcs, selected, "c", [], user.lang),
   );
 }
 
@@ -234,11 +246,12 @@ async function showTimeStep(
   d: Deps,
   chatId: number,
   msgId: number,
-  userId: number,
+  user: U,
   data: ClientWizardData,
   pub: PublicSnapshot,
   customNotice?: string,
 ) {
+  const t = tr(user.lang);
   const zPcs = zonePCs(pub.settings.pcList, pub.settings.zones, data.zone!);
   const slots = findAvailableStartTimes({
     daySerial: data.daySerial!,
@@ -251,30 +264,31 @@ async function showTimeStep(
     minDurationMinutes: 60,
     preferredPcs: data.preferredPcs,
   });
-  await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "time", data });
-  const head = headerSummary({ ...data, startAbs: undefined, durationMin: undefined }, pub.settings.pcList);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "time", data });
+  const head = headerSummary({ ...data, startAbs: undefined, durationMin: undefined }, pub.settings.pcList, user.lang);
   if (!slots.length) {
     await editWizard(
       d,
       chatId,
       msgId,
-      `${head}\n\n😔 ${customNotice ?? "На обрану дату немає вільних годин для цих параметрів."}`,
+      `${head}\n\n😔 ${customNotice ?? t.noHours}`,
       {
         inline_keyboard: [
           [
-            { text: "⬅️ Назад", callback_data: "c:back" },
-            { text: "❌ Скасувати", callback_data: "c:cancel" },
+            { text: t.back, callback_data: "c:back" },
+            { text: t.cancel, callback_data: "c:cancel" },
           ],
         ],
       },
     );
     return;
   }
-  const prompt = customNotice ?? "🕒 <b>Крок 3/6 · Оберіть час початку</b>\n\nПоказані лише години, коли потрібна кількість ПК вільна:";
-  await editWizard(d, chatId, msgId, `${head}\n\n${prompt}`, clientTimeKeyboard(slots, data.daySerial!));
+  const prompt = customNotice ?? t.step3;
+  await editWizard(d, chatId, msgId, `${head}\n\n${prompt}`, clientTimeKeyboard(slots, data.daySerial!, "c", user.lang));
 }
 
-async function showDurationStep(d: Deps, chatId: number, msgId: number, userId: number, data: ClientWizardData, pub: PublicSnapshot) {
+async function showDurationStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, pub: PublicSnapshot) {
+  const t = tr(user.lang);
   const zPcs = zonePCs(pub.settings.pcList, pub.settings.zones, data.zone!);
   const options = findAvailableDurations({
     startAbs: data.startAbs!,
@@ -284,14 +298,14 @@ async function showDurationStep(d: Deps, chatId: number, msgId: number, userId: 
     bookings: pub.busySlots,
     preferredPcs: data.preferredPcs,
   });
-  await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "duration", data });
-  const head = headerSummary({ ...data, durationMin: undefined }, pub.settings.pcList);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "duration", data });
+  const head = headerSummary({ ...data, durationMin: undefined }, pub.settings.pcList, user.lang);
   if (!options.length) {
-    await editWizard(d, chatId, msgId, `${head}\n\n⚠️ На цей час уже немає доступних слотів. Оберіть інший час початку.`, {
+    await editWizard(d, chatId, msgId, `${head}\n\n${t.noSlotsFromTime}`, {
       inline_keyboard: [
         [
-          { text: "⬅️ Назад", callback_data: "c:back" },
-          { text: "❌ Скасувати", callback_data: "c:cancel" },
+          { text: t.back, callback_data: "c:back" },
+          { text: t.cancel, callback_data: "c:cancel" },
         ],
       ],
     });
@@ -301,21 +315,22 @@ async function showDurationStep(d: Deps, chatId: number, msgId: number, userId: 
     d,
     chatId,
     msgId,
-    `${head}\n\n⏱ <b>Крок 4/6 · Оберіть тривалість</b>`,
-    clientDurationKeyboard(options),
+    `${head}\n\n${t.step4}`,
+    clientDurationKeyboard(options, "c", user.lang),
   );
 }
 
 async function showNameStep(d: Deps, chatId: number, msgId: number, user: ClientUser, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
   await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "name", data });
   const tgName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
-  const head = headerSummary(data, settings.pcList);
+  const head = headerSummary(data, settings.pcList, user.lang);
   await editWizard(
     d,
     chatId,
     msgId,
-    `${head}\n\n👤 <b>Крок 5/6 · Ваше ім'я</b>\n\nЯк вас записати на бронь?`,
-    clientNameKeyboard(tgName),
+    `${head}\n\n${t.step5}`,
+    clientNameKeyboard(tgName, user.lang),
   );
 }
 
@@ -328,15 +343,15 @@ async function enterPhoneInput(
   settings: Settings,
   errorText?: string,
 ) {
-  const head = headerSummary(data, settings.pcList);
+  const t = tr(user.lang);
+  const head = headerSummary(data, settings.pcList, user.lang);
   const body =
-    errorText ??
-    "📞 <b>Крок 6/6 · Контакт для зв'язку</b>\n\nПоділіться номером телефону кнопкою нижче або введіть його повідомленням (напр. <code>+48 501 234 567</code>):";
-  await editWizard(d, chatId, msgId, `${head}\n\n${body}`, clientContactKeyboard(false));
+    errorText ?? t.step6Phone;
+  await editWizard(d, chatId, msgId, `${head}\n\n${body}`, clientContactKeyboard(false, user.lang));
   if (!data.phonePromptMsgId) {
-    const sent = await d.api.sendMessage(chatId, "👇 Натисніть кнопку нижче, щоб поділитися номером, або надішліть його текстом:", {
+    const sent = await d.api.sendMessage(chatId, t.phonePrompt, {
       reply_markup: {
-        keyboard: [[{ text: "📱 Поділитися номером телефону", request_contact: true }]],
+        keyboard: [[{ text: t.sharePhone, request_contact: true }]],
         resize_keyboard: true,
         one_time_keyboard: true,
       },
@@ -347,47 +362,50 @@ async function enterPhoneInput(
 }
 
 async function showContactStep(d: Deps, chatId: number, msgId: number, user: ClientUser, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
   if (user.username) {
     await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "contact", data });
-    const head = headerSummary(data, settings.pcList);
+    const head = headerSummary(data, settings.pcList, user.lang);
     await editWizard(
       d,
       chatId,
       msgId,
-      `${head}\n\n📞 <b>Крок 6/6 · Контакт для зв'язку</b>\n\nВаш Telegram: <code>@${esc(user.username)}</code>\nБажаєте також додати номер телефону?`,
-      clientContactKeyboard(true),
+      `${head}\n\n${t.step6Username(esc(user.username))}`,
+      clientContactKeyboard(true, user.lang),
     );
   } else {
     await enterPhoneInput(d, chatId, msgId, user, data, settings);
   }
 }
 
-async function showConfirmStep(d: Deps, chatId: number, msgId: number, userId: number, data: ClientWizardData, settings: Settings) {
-  await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "confirm", data });
-  const details = clientConfirmDetails(viewOf(data), settings.pcList);
+async function showConfirmStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "confirm", data });
+  const details = clientConfirmDetails(viewOf(data), settings.pcList, user.lang);
   await editWizard(
     d,
     chatId,
     msgId,
-    `📝 <b>Перевірте деталі бронювання</b>\n\n${details}\n\nНатисніть «Підтвердити бронь», щоб забронювати ПК.`,
-    clientConfirmKeyboard(),
+    `${t.confirmTitle}\n\n${details}\n\n${t.confirmHint}`,
+    clientConfirmKeyboard(user.lang),
   );
 }
 
 /* ───────────── «Мої броні» та захист від IDOR ───────────── */
 
-async function showMyBookings(d: Deps, chatId: number, msgId: number, userId: number) {
-  const { bookings, settings } = await readClientOwnBookings(d.sheet, d.db, userId, nowMin(d));
+async function showMyBookings(d: Deps, chatId: number, msgId: number, user: U) {
+  const t = tr(user.lang);
+  const { bookings, settings } = await readClientOwnBookings(d.sheet, d.db, user.id, nowMin(d));
   if (!bookings.length) {
     await editWizard(
       d,
       chatId,
       msgId,
-      "📋 <b>Мої броні</b>\n\nУ вас поки немає активних майбутніх бронювань.",
+      t.myEmpty,
       {
         inline_keyboard: [
-          [{ text: "🎮 Забронювати ПК", callback_data: "c:book" }],
-          [{ text: "⬅️ Головне меню", callback_data: "c:menu" }],
+          [{ text: t.bookPc, callback_data: "c:book" }],
+          [{ text: t.mainMenu, callback_data: "c:menu" }],
         ],
       },
     );
@@ -396,19 +414,19 @@ async function showMyBookings(d: Deps, chatId: number, msgId: number, userId: nu
 
   const blocks = bookings.map((b, i) => {
     const endStr = b.end % MIN_PER_DAY === 0 ? "24:00" : formatHHMM(b.end);
-    return `${i + 1}. 📅 <b>${formatDate(b.date)}</b> · ${formatHHMM(b.start)}–${endStr}\n   💻 ${pcsLabel(b.pcs, settings.pcList)}${b.zone ? ` (${esc(b.zone)})` : ""} · 👤 ${esc(b.name)}`;
+    return `${i + 1}. 📅 <b>${dateLabel(b.date, user.lang)}</b> · ${formatHHMM(b.start)}–${endStr}\n   💻 ${pcsLabel(b.pcs, settings.pcList, user.lang)}${b.zone ? ` (${esc(b.zone)})` : ""} · 👤 ${esc(b.name)}`;
   });
   const actionRows = bookings.map((b) => [
-    { text: `👁 Деталі (${formatDate(b.date).slice(0, 5)} ${formatHHMM(b.start)})`, callback_data: `c:myview:${b.id}` },
-    { text: "❌ Скасувати", callback_data: `c:mycan:${b.id}` },
+    { text: t.detailsBtn(`${formatDate(b.date).slice(0, 5)} ${formatHHMM(b.start)}`), callback_data: `c:myview:${b.id}` },
+    { text: t.cancel, callback_data: `c:mycan:${b.id}` },
   ]);
   await editWizard(
     d,
     chatId,
     msgId,
-    `📋 <b>Мої активні броні</b> (${bookings.length}/${MAX_CLIENT_BOOKINGS}):\n\n${blocks.join("\n\n")}`,
+    `${t.myTitle(bookings.length, MAX_CLIENT_BOOKINGS)}\n\n${blocks.join("\n\n")}`,
     {
-      inline_keyboard: [...actionRows, [{ text: "⬅️ Головне меню", callback_data: "c:menu" }]],
+      inline_keyboard: [...actionRows, [{ text: t.mainMenu, callback_data: "c:menu" }]],
     },
   );
 }
@@ -421,12 +439,13 @@ async function performClientCancel(
   user: ClientUser,
   answer: Answer,
 ) {
+  const t = tr(user.lang);
   const authorized = await readAuthorizedClientBooking(d.sheet, d.db, bookingId, user.id, d.env);
   if (!authorized) {
-    await answer({ toast: NEUTRAL_BOOKING_ERROR });
+    await answer({ toast: t.unavailable });
     return;
   }
-  await answer({ toast: "Скасовую…" });
+  await answer({ toast: t.cancelling });
 
   await clearBooking(d.sheet, bookingId);
   await markClientBookingCancelled(d.db, bookingId);
@@ -439,11 +458,11 @@ async function performClientCancel(
 
   const day = businessDay(authorized.settings.schedule, authorized.booking.start);
   await notifyAdmins(d, adminClientCancelledText(authorized.booking, authorized.settings.pcList), openInBotKeyboard(d, "📅 Броні на цей день", `day_${day}`));
-  await editWizard(d, chatId, msgId, "🗑 <b>Бронь скасовано.</b>", {
+  await editWizard(d, chatId, msgId, t.cancelledDone, {
     inline_keyboard: [
       [
-        { text: "📋 Мої броні", callback_data: "c:my" },
-        { text: "🏠 Головне меню", callback_data: "c:menu" },
+        { text: t.myBookings, callback_data: "c:my" },
+        { text: t.home, callback_data: "c:menu" },
       ],
     ],
   });
@@ -471,10 +490,10 @@ const viewOf = (data: ClientWizardData): ClientConfirmView => ({
   contact: data.contact!,
 });
 
-const doneKeyboard = (): Keyboard => ({
+const doneKeyboard = (t: Dict): Keyboard => ({
   inline_keyboard: [
-    [{ text: "📋 Мої броні", callback_data: "c:my" }],
-    [{ text: "🏠 Головне меню", callback_data: "c:menu" }],
+    [{ text: t.myBookings, callback_data: "c:my" }],
+    [{ text: t.home, callback_data: "c:menu" }],
   ],
 });
 
@@ -534,19 +553,20 @@ export async function verifyWrittenBooking(d: Deps, id: string, expected: number
 async function showConfirmRetry(
   d: Deps,
   q: { chat_id: number; message_id: number },
-  userId: number,
+  user: U,
   data: ClientWizardData,
   settings: Settings | null,
   notice: string,
 ) {
-  await saveClientSession(d.db, { user_id: userId, message_id: q.message_id, step: "confirm", data });
-  const details = settings ? `\n\n${clientConfirmDetails(viewOf(data), settings.pcList)}` : "";
+  const t = tr(user.lang);
+  await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "confirm", data });
+  const details = settings ? `\n\n${clientConfirmDetails(viewOf(data), settings.pcList, user.lang)}` : "";
   await editWizard(
     d,
     q.chat_id,
     q.message_id,
-    `⚠️ ${notice}${details}\n\nНатисніть «Підтвердити бронь», щоб спробувати ще раз.`,
-    clientConfirmKeyboard(),
+    `⚠️ ${notice}${details}\n\n${t.retryHint}`,
+    clientConfirmKeyboard(user.lang),
   );
 }
 
@@ -562,11 +582,12 @@ async function confirmClientBooking(
   data: ClientWizardData,
   answer: Answer,
 ): Promise<void> {
+  const t = tr(user.lang);
   if (!(await transitionClientSession(d.db, user.id, "confirm", "saving"))) {
-    return answer({ toast: "Бронювання вже обробляється…" });
+    return answer({ toast: t.processing });
   }
-  await answer({ toast: "Записую бронь…" });
-  await editWizard(d, q.chat_id, q.message_id, "⏳ <b>Перевіряю доступність та записую бронь…</b>", { inline_keyboard: [] });
+  await answer({ toast: t.writingToast });
+  await editWizard(d, q.chat_id, q.message_id, t.writing, { inline_keyboard: [] });
 
   const { date, from, to } = intervalToBookingTime(data.startAbs!, data.startAbs! + data.durationMin!);
   const booking: NewBooking = { date, pcs: data.pcs!, from, to, name: data.name!, contact: data.contact!, note: CLIENT_NOTE };
@@ -594,13 +615,13 @@ async function confirmClientBooking(
     details: { rows, pcs: booking.pcs, date: booking.date, from: booking.from, to: booking.to },
   });
   const view = viewOf(data);
-  const details = clientConfirmDetails(view, settings.pcList);
+  const details = clientConfirmDetails(view, settings.pcList, user.lang);
   const adminText = adminNewClientBookingText(view, settings.pcList);
   // Бронь уже в таблиці: збій Telegram на редагуванні не має зупиняти сповіщення адмінам і перевірку.
   const show = (text: string, kb: Keyboard) =>
     editWizard(d, q.chat_id, q.message_id, text, kb).catch((err) => console.error("Повідомлення клієнту про бронь", id, safeError(err)));
   // Перечитування таблиці після запису йде ~17 с — показуємо бронь одразу, з явним статусом «перевіряється».
-  await show(`✅ <b>Бронь записано!</b>\n\n${details}\n\n⏳ Перевіряю запис у таблиці…`, { inline_keyboard: [] });
+  await show(`${t.written}\n\n${details}\n\n${t.checkingSheet}`, { inline_keyboard: [] });
   await notifyAdmins(d, adminText, openInBotKeyboard(d, "🔎 Відкрити бронь", `bk_${id}`));
 
   const outcome = await verifyWrittenBooking(d, id, rows.length);
@@ -611,7 +632,7 @@ async function confirmClientBooking(
       `❗ Бронь клієнта <code>${esc(id)}</code> не підтвердилась у таблиці: ${esc(outcome.reason)}\n${adminText}`,
       openInBotKeyboard(d, "🔎 Відкрити бронь", `bk_${id}`),
     );
-    await show(`⚠️ <b>Таблиця не підтвердила вашу бронь.</b>\n\n${details}\n\nАдміністратора вже повідомлено — з вами зв'яжуться.`, doneKeyboard());
+    await show(`${t.notConfirmed}\n\n${details}\n\n${t.adminNotified}`, doneKeyboard(t));
     return;
   }
   if (outcome.kind === "ok" && !outcome.statuses.every(isOkStatus)) {
@@ -623,8 +644,8 @@ async function confirmClientBooking(
       openInBotKeyboard(d, "🔎 Відкрити бронь", `bk_${id}`),
     );
   }
-  const title = outcome.kind === "ok" ? "✅ <b>Бронь підтверджено!</b>" : "✅ <b>Бронь записано!</b>";
-  await show(`${title}\n\n${details}\n\nЧекаємо на вас у клубі! Нагадаємо за 30 хв до початку.`, doneKeyboard());
+  const title = outcome.kind === "ok" ? t.confirmed : t.written;
+  await show(`${title}\n\n${details}\n\n${t.seeYou}`, doneKeyboard(t));
 }
 
 async function onConfirmError(
@@ -636,6 +657,7 @@ async function onConfirmError(
   attempt: { id: string; linked: boolean },
   err: unknown,
 ): Promise<void> {
+  const t = tr(user.lang);
   // Ці помилки виникають до запису в таблицю — прив'язку в D1 можна закрити.
   const beforeWrite =
     err instanceof ClientLimitError ||
@@ -653,11 +675,11 @@ async function onConfirmError(
       d,
       q.chat_id,
       q.message_id,
-      `⚠️ У вас уже є <b>${MAX_CLIENT_BOOKINGS}</b> активні броні. Скасуйте одну в «Мої броні», щоб створити нову.`,
+      t.limitAtConfirm(MAX_CLIENT_BOOKINGS),
       {
         inline_keyboard: [
-          [{ text: "📋 Мої броні", callback_data: "c:my" }],
-          [{ text: "⬅️ Головне меню", callback_data: "c:menu" }],
+          [{ text: t.myBookings, callback_data: "c:my" }],
+          [{ text: t.mainMenu, callback_data: "c:menu" }],
         ],
       },
     );
@@ -691,26 +713,26 @@ async function onConfirmError(
       contact: data.contact,
     };
     await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "time", data: nextData });
-    const head = headerSummary(nextData, settings.pcList);
+    const head = headerSummary(nextData, settings.pcList, user.lang);
     if (nearest.length) {
       await editWizard(
         d,
         q.chat_id,
         q.message_id,
-        `${head}\n\n⚠️ <b>На жаль, ці ПК щойно зайняли.</b>\nОберіть найближчий вільний час початку:`,
-        clientTimeKeyboard(nearest, data.daySerial!),
+        `${head}\n\n${t.takenPickNearest}`,
+        clientTimeKeyboard(nearest, data.daySerial!, "c", user.lang),
       );
     } else {
       await editWizard(
         d,
         q.chat_id,
         q.message_id,
-        `${head}\n\n⚠️ <b>На жаль, ці ПК щойно зайняли, і на цей день вільного часу більше немає.</b>`,
+        `${head}\n\n${t.takenNoMore}`,
         {
           inline_keyboard: [
             [
-              { text: "⬅️ Назад", callback_data: "c:back" },
-              { text: "❌ Скасувати", callback_data: "c:cancel" },
+              { text: t.back, callback_data: "c:back" },
+              { text: t.cancel, callback_data: "c:cancel" },
             ],
           ],
         },
@@ -721,11 +743,11 @@ async function onConfirmError(
 
   if (err instanceof BookingOutOfHoursError || err instanceof SheetFullError) {
     await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "confirm", data });
-    await editWizard(d, q.chat_id, q.message_id, `⚠️ ${esc(err.message)}`, {
+    await editWizard(d, q.chat_id, q.message_id, `⚠️ ${err instanceof SheetFullError ? t.sheetFull : t.outOfHours}`, {
       inline_keyboard: [
         [
-          { text: "⬅️ Назад", callback_data: "c:back" },
-          { text: "🏠 Головне меню", callback_data: "c:menu" },
+          { text: t.back, callback_data: "c:back" },
+          { text: t.home, callback_data: "c:menu" },
         ],
       ],
     });
@@ -733,7 +755,7 @@ async function onConfirmError(
   }
 
   if (err instanceof LockBusyError) {
-    return showConfirmRetry(d, q, user.id, data, settings, "Таблицю зараз записує хтось інший — спробуйте ще раз за кілька секунд.");
+    return showConfirmRetry(d, q, user, data, settings, t.lockBusy);
   }
 
   // Збій прив'язки вже залоговано в linkClientBooking (кожна спроба).
@@ -748,7 +770,7 @@ async function onConfirmError(
         (settings ? `\n${adminNewClientBookingText(viewOf(data), settings.pcList)}` : ""),
     );
   }
-  await showConfirmRetry(d, q, user.id, data, settings, "Не вдалося записати бронь через тимчасову помилку.");
+  await showConfirmRetry(d, q, user, data, settings, t.writeFailed);
 }
 
 /* ───────────── публічні обробники (тільки chatType === 'private') ───────────── */
@@ -761,9 +783,9 @@ export async function onClientStart(d: Deps, user: ClientUser, chatType: string 
     await cleanupPhonePrompt(d, user.id, data);
     await clearClientSession(d.db, user.id);
   }
-  await d.api.sendMessage(user.id, clientWelcomeText(), {
+  await d.api.sendMessage(user.id, clientWelcomeText(user.lang), {
     parse_mode: "HTML",
-    reply_markup: clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)),
+    reply_markup: clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env), user.lang),
     link_preview_options: { is_disabled: true },
   });
 }
@@ -774,8 +796,9 @@ export async function onClientCallback(
   user: ClientUser,
   answer: Answer,
 ): Promise<void> {
+  const t = tr(user.lang);
   if ((q.chat_type ?? "private") !== "private") {
-    await answer({ toast: "Доступно лише в особистих повідомленнях." });
+    await answer({ toast: t.onlyPrivate });
     return;
   }
   try {
@@ -787,8 +810,8 @@ export async function onClientCallback(
       d,
       q.chat_id,
       q.message_id,
-      "❗ Тимчасова помилка. Спробуйте ще раз.",
-      { inline_keyboard: [[{ text: "⬅️ Головне меню", callback_data: "c:menu" }]] },
+      t.tempError,
+      { inline_keyboard: [[{ text: t.mainMenu, callback_data: "c:menu" }]] },
     ).catch(() => {});
   }
 }
@@ -799,7 +822,23 @@ async function handleClientCallback(
   user: ClientUser,
   answer: Answer,
 ): Promise<void> {
+  const t = tr(user.lang);
   const dataStr = q.data;
+
+  // 🌐 Мова: список мов → обрати → головне меню новою мовою.
+  if (dataStr === "c:lang") {
+    await answer({});
+    await editWizard(d, q.chat_id, q.message_id, t.chooseLanguage, languageKeyboard(LANGS.map((l) => ({ lang: l, text: LANG_BUTTON[l] })), user.lang));
+    return;
+  }
+  if (dataStr.startsWith("c:lang:")) {
+    const lang = dataStr.slice("c:lang:".length);
+    if (!isLang(lang)) return answer({});
+    await chooseLang(d.db, user.id, lang);
+    await answer({ toast: tr(lang).languageSaved });
+    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(lang), clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env), lang));
+    return;
+  }
 
   // Нагадування клієнту за 30 хв (з обов'язковою перевіркою власника для кожної дії)
   if (dataStr.startsWith("c:rem:")) {
@@ -810,23 +849,23 @@ async function handleClientCallback(
     const who = { id: user.id, name: user.displayName };
 
     if (act === "ok") {
-      return onClientReminderConfirm(d, bookingId, { chat_id: q.chat_id, message_id: q.message_id }, who, answer);
+      return onClientReminderConfirm(d, bookingId, { chat_id: q.chat_id, message_id: q.message_id }, who, answer, user.lang);
     }
     if (act === "can") {
       const owner = await getAuthorizedClientBooking(d.db, bookingId, user.id, d.env);
-      if (!owner) return answer({ toast: NEUTRAL_BOOKING_ERROR });
+      if (!owner) return answer({ toast: t.unavailable });
       await answer({});
-      await editWizard(d, q.chat_id, q.message_id, "❓ Ви впевнені, що хочете скасувати бронь?", {
+      await editWizard(d, q.chat_id, q.message_id, t.remCancelAsk, {
         inline_keyboard: [
-          [{ text: "✅ Так, скасувати", callback_data: `c:rem:canok:${bookingId}` }],
-          [{ text: "⬅️ Назад", callback_data: `c:rem:back:${bookingId}` }],
+          [{ text: t.yesCancel, callback_data: `c:rem:canok:${bookingId}` }],
+          [{ text: t.back, callback_data: `c:rem:back:${bookingId}` }],
         ],
       });
       return;
     }
     if (act === "back") {
       const owner = await getAuthorizedClientBooking(d.db, bookingId, user.id, d.env);
-      if (!owner) return answer({ toast: NEUTRAL_BOOKING_ERROR });
+      if (!owner) return answer({ toast: t.unavailable });
       await answer({});
       const row = await d.db
         .prepare("SELECT text FROM sent_reminders WHERE chat_id = ?1 AND message_id = ?2")
@@ -836,8 +875,8 @@ async function handleClientCallback(
         d,
         q.chat_id,
         q.message_id,
-        row?.text ?? "⏰ Нагадування про вашу бронь. Все в силі?",
-        clientReminderKeyboard(bookingId),
+        row?.text ?? t.remDefault,
+        clientReminderKeyboard(bookingId, user.lang),
       );
       return;
     }
@@ -855,50 +894,51 @@ async function handleClientCallback(
       await cleanupPhonePrompt(d, q.chat_id, JSON.parse(existing.data) as ClientWizardData);
       await clearClientSession(d.db, user.id);
     }
-    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(), clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)));
+    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(user.lang), clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env), user.lang));
     return;
   }
 
   if (dataStr === "c:info") {
     await answer({});
     const pub = await readPublicSnapshot(d.sheet);
-    const availability = publicAvailabilityView(pub.busySlots, pub.settings, nowMin(d));
-    await editWizard(d, q.chat_id, q.message_id, `${clientInfoText(pub.settings)}\n\n${availability}`, {
+    const availability = publicAvailabilityView(pub.busySlots, pub.settings, nowMin(d), user.lang);
+    await editWizard(d, q.chat_id, q.message_id, `${clientInfoText(pub.settings, user.lang)}\n\n${availability}`, {
       inline_keyboard: [
-        [{ text: "🎮 Забронювати ПК", callback_data: "c:book" }],
-        [{ text: "⬅️ Головне меню", callback_data: "c:menu" }],
+        [{ text: t.bookPc, callback_data: "c:book" }],
+        [{ text: t.mainMenu, callback_data: "c:menu" }],
       ],
     });
     return;
   }
 
   if (dataStr === "c:my") {
-    await answer({ toast: "Оновлюю…" });
-    await showMyBookings(d, q.chat_id, q.message_id, user.id);
+    await answer({ toast: t.updating });
+    await showMyBookings(d, q.chat_id, q.message_id, user);
     return;
   }
 
   if (dataStr.startsWith("c:myview:")) {
     const bookingId = dataStr.slice("c:myview:".length);
     const authorized = await readAuthorizedClientBooking(d.sheet, d.db, bookingId, user.id, d.env);
-    if (!authorized) return answer({ toast: NEUTRAL_BOOKING_ERROR });
+    if (!authorized) return answer({ toast: t.unavailable });
     await answer({});
     const b = authorized.booking;
     const details = clientConfirmDetails(
       {
         startAbs: b.start,
         durationMin: b.end - b.start,
-        zone: b.zone || "Загальна",
+        zone: b.zone || t.zoneGeneral,
         pcs: b.pcs,
         name: b.name,
         contact: b.contact || "—",
       },
       authorized.settings.pcList,
+      user.lang,
     );
-    await editWizard(d, q.chat_id, q.message_id, `📌 <b>Деталі бронювання</b>\n\n${details}`, {
+    await editWizard(d, q.chat_id, q.message_id, `${t.detailsTitle}\n\n${details}`, {
       inline_keyboard: [
-        [{ text: "❌ Скасувати бронь", callback_data: `c:mycan:${b.id}` }],
-        [{ text: "⬅️ Мої броні", callback_data: "c:my" }],
+        [{ text: t.cancelBooking, callback_data: `c:mycan:${b.id}` }],
+        [{ text: t.backToMy, callback_data: "c:my" }],
       ],
     });
     return;
@@ -907,12 +947,12 @@ async function handleClientCallback(
   if (dataStr.startsWith("c:mycan:")) {
     const bookingId = dataStr.slice("c:mycan:".length);
     const owner = await getAuthorizedClientBooking(d.db, bookingId, user.id, d.env);
-    if (!owner) return answer({ toast: NEUTRAL_BOOKING_ERROR });
+    if (!owner) return answer({ toast: t.unavailable });
     await answer({});
-    await editWizard(d, q.chat_id, q.message_id, "❓ <b>Підтвердіть скасування броні</b>\n\nВи дійсно хочете скасувати цю бронь?", {
+    await editWizard(d, q.chat_id, q.message_id, t.confirmCancelTitle, {
       inline_keyboard: [
-        [{ text: "✅ Так, скасувати", callback_data: `c:mycanok:${bookingId}` }],
-        [{ text: "⬅️ Назад", callback_data: "c:my" }],
+        [{ text: t.yesCancel, callback_data: `c:mycanok:${bookingId}` }],
+        [{ text: t.back, callback_data: "c:my" }],
       ],
     });
     return;
@@ -937,34 +977,34 @@ async function handleClientCallback(
         d,
         q.chat_id,
         q.message_id,
-        `⚠️ <b>Досягнуто ліміт бронювань</b>\n\nВи можете мати не більше <b>${MAX_CLIENT_BOOKINGS}</b> активних майбутніх броней одночасно.\n\nВи можете переглянути або скасувати одну з існуючих броней у розділі «Мої броні».`,
+        t.limitReached(MAX_CLIENT_BOOKINGS),
         {
           inline_keyboard: [
-            [{ text: "📋 Мої броні", callback_data: "c:my" }],
-            [{ text: "⬅️ Головне меню", callback_data: "c:menu" }],
+            [{ text: t.myBookings, callback_data: "c:my" }],
+            [{ text: t.mainMenu, callback_data: "c:menu" }],
           ],
         },
       );
       return;
     }
-    await showDateStep(d, q.chat_id, q.message_id, user.id, {}, settings);
+    await showDateStep(d, q.chat_id, q.message_id, user, {}, settings);
     return;
   }
 
   // Далі — кроки активної сесії майстра
   const session = await getClientSession(d.db, user.id);
   if (dataStr === "c:cancel") {
-    await answer({ toast: "Бронювання скасовано" });
+    await answer({ toast: t.bookingCancelledToast });
     if (session) {
       await cleanupPhonePrompt(d, q.chat_id, JSON.parse(session.data) as ClientWizardData);
       await clearClientSession(d.db, user.id);
     }
-    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(), clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)));
+    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(user.lang), clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env), user.lang));
     return;
   }
 
   if (!session || (session.message_id !== null && session.message_id !== q.message_id)) {
-    return answer({ toast: "Ця форма застаріла. Почніть спочатку." });
+    return answer({ toast: t.staleForm });
   }
 
   const data = JSON.parse(session.data) as ClientWizardData;
@@ -974,30 +1014,30 @@ async function handleClientCallback(
     const settings = await loadSettings(d.sheet);
     switch (session.step) {
       case "zone":
-        return showDateStep(d, q.chat_id, q.message_id, user.id, {}, settings);
+        return showDateStep(d, q.chat_id, q.message_id, user, {}, settings);
       case "count":
-        return showZoneStep(d, q.chat_id, q.message_id, user.id, { daySerial: data.daySerial }, settings);
+        return showZoneStep(d, q.chat_id, q.message_id, user, { daySerial: data.daySerial }, settings);
       case "pick_pcs":
-        return showCountStep(d, q.chat_id, q.message_id, user.id, { daySerial: data.daySerial, zone: data.zone }, settings);
+        return showCountStep(d, q.chat_id, q.message_id, user, { daySerial: data.daySerial, zone: data.zone }, settings);
       case "time":
         if (data.preferredPcs?.length) {
           return showPickPcsStep(
             d,
             q.chat_id,
             q.message_id,
-            user.id,
+            user,
             { daySerial: data.daySerial, zone: data.zone, pickedPcs: data.preferredPcs },
             settings,
           );
         }
-        return showCountStep(d, q.chat_id, q.message_id, user.id, { daySerial: data.daySerial, zone: data.zone }, settings);
+        return showCountStep(d, q.chat_id, q.message_id, user, { daySerial: data.daySerial, zone: data.zone }, settings);
       case "duration": {
         const pub = await readPublicSnapshot(d.sheet);
-        return showTimeStep(d, q.chat_id, q.message_id, user.id, data, pub);
+        return showTimeStep(d, q.chat_id, q.message_id, user, data, pub);
       }
       case "name": {
         const pub = await readPublicSnapshot(d.sheet);
-        return showDurationStep(d, q.chat_id, q.message_id, user.id, data, pub);
+        return showDurationStep(d, q.chat_id, q.message_id, user, data, pub);
       }
       case "name_input":
         return showNameStep(d, q.chat_id, q.message_id, user, data, settings);
@@ -1010,7 +1050,7 @@ async function handleClientCallback(
       case "confirm":
         return showContactStep(d, q.chat_id, q.message_id, user, data, settings);
       default:
-        return showDateStep(d, q.chat_id, q.message_id, user.id, {}, settings);
+        return showDateStep(d, q.chat_id, q.message_id, user, {}, settings);
     }
   }
 
@@ -1020,7 +1060,7 @@ async function handleClientCallback(
     const settings = await loadSettings(d.sheet);
     const w = windowOf(settings.schedule, daySerial);
     if (w.end <= w.start) {
-      return answer({ toast: "У цей день клуб зачинений" });
+      return answer({ toast: t.closedDay });
     }
     await answer({});
     data.daySerial = daySerial;
@@ -1028,7 +1068,7 @@ async function handleClientCallback(
     data.durationMin = undefined;
     data.pcs = undefined;
     data.editing = false;
-    return showZoneStep(d, q.chat_id, q.message_id, user.id, data, settings);
+    return showZoneStep(d, q.chat_id, q.message_id, user, data, settings);
   }
 
   // Крок 2а: Зона
@@ -1037,7 +1077,7 @@ async function handleClientCallback(
     const settings = await loadSettings(d.sheet);
     const zones = availableZones(settings.pcList, settings.zones);
     const zone = zones[idx];
-    if (!zone) return answer({ toast: "Зону не знайдено" });
+    if (!zone) return answer({ toast: t.zoneNotFound });
     await answer({});
     data.zone = zone;
     data.count = undefined;
@@ -1046,37 +1086,37 @@ async function handleClientCallback(
     data.startAbs = undefined;
     data.durationMin = undefined;
     data.pcs = undefined;
-    return showCountStep(d, q.chat_id, q.message_id, user.id, data, settings);
+    return showCountStep(d, q.chat_id, q.message_id, user, data, settings);
   }
 
   // Крок 2б: Кількість ПК
   if (dataStr.startsWith("c:n:")) {
     const count = Number(dataStr.slice("c:n:".length));
     if (!Number.isInteger(count) || count < 1 || count > MAX_CLIENT_PCS) {
-      return answer({ toast: "Некоректна кількість ПК" });
+      return answer({ toast: t.badCount });
     }
-    await answer({ toast: "Шукаю вільний час…" });
+    await answer({ toast: t.searching });
     data.count = count;
     data.preferredPcs = undefined;
     data.pickedPcs = undefined;
     const pub = await readPublicSnapshot(d.sheet);
-    return showTimeStep(d, q.chat_id, q.message_id, user.id, data, pub);
+    return showTimeStep(d, q.chat_id, q.message_id, user, data, pub);
   }
 
   if (dataStr === "c:more") {
     await answer({});
     const settings = await loadSettings(d.sheet);
-    const head = headerSummary(data, settings.pcList);
+    const head = headerSummary(data, settings.pcList, user.lang);
     await editWizard(
       d,
       q.chat_id,
       q.message_id,
-      `${head}\n\n👥 <b>Бронювання понад ${MAX_CLIENT_PCS} ПК</b>\n\nДля великих компаній (більше 5 ПК) будь ласка, зв'яжіться з адміністратором клубу напряму, щоб ми зручно розсадили вашу групу.`,
+      `${head}\n\n${t.moreTitle(MAX_CLIENT_PCS)}`,
       {
         inline_keyboard: [
           [
-            { text: "⬅️ Обрати до 5 ПК", callback_data: "c:back" },
-            { text: "🏠 Головне меню", callback_data: "c:menu" },
+            { text: t.upToMax(MAX_CLIENT_PCS), callback_data: "c:back" },
+            { text: t.home, callback_data: "c:menu" },
           ],
         ],
       },
@@ -1088,48 +1128,48 @@ async function handleClientCallback(
     await answer({});
     const settings = await loadSettings(d.sheet);
     data.pickedPcs = data.preferredPcs ? [...data.preferredPcs] : [];
-    return showPickPcsStep(d, q.chat_id, q.message_id, user.id, data, settings);
+    return showPickPcsStep(d, q.chat_id, q.message_id, user, data, settings);
   }
 
   if (dataStr.startsWith("c:pc:")) {
     const pc = Number(dataStr.slice("c:pc:".length));
     const settings = await loadSettings(d.sheet);
     const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
-    if (!zPcs.includes(pc)) return answer({ toast: "Некоректний ПК" });
+    if (!zPcs.includes(pc)) return answer({ toast: t.badPc });
     const picked = new Set(data.pickedPcs ?? []);
     if (picked.has(pc)) {
       picked.delete(pc);
     } else {
       if (picked.size >= MAX_CLIENT_PCS) {
-        return answer({ toast: `Максимум ${MAX_CLIENT_PCS} ПК в одній броні` });
+        return answer({ toast: t.maxPcs(MAX_CLIENT_PCS) });
       }
       picked.add(pc);
     }
     await answer({});
     data.pickedPcs = [...picked].sort((a, b) => a - b);
-    return showPickPcsStep(d, q.chat_id, q.message_id, user.id, data, settings);
+    return showPickPcsStep(d, q.chat_id, q.message_id, user, data, settings);
   }
 
   if (dataStr === "c:pcok") {
     const picked = [...(data.pickedPcs ?? [])].sort((a, b) => a - b);
-    if (!picked.length) return answer({ toast: "Оберіть хоча б один ПК" });
-    await answer({ toast: "Шукаю вільний час…" });
+    if (!picked.length) return answer({ toast: t.pickAtLeastOne });
+    await answer({ toast: t.searching });
     data.preferredPcs = picked;
     data.count = picked.length;
     const pub = await readPublicSnapshot(d.sheet);
-    return showTimeStep(d, q.chat_id, q.message_id, user.id, data, pub);
+    return showTimeStep(d, q.chat_id, q.message_id, user, data, pub);
   }
 
   // Крок 3: Час початку
   if (dataStr.startsWith("c:t:")) {
     const startAbs = Number(dataStr.slice("c:t:".length));
-    if (!Number.isFinite(startAbs)) return answer({ toast: "Некоректний час" });
+    if (!Number.isFinite(startAbs)) return answer({ toast: t.badTime });
     await answer({});
     data.startAbs = startAbs;
     data.durationMin = undefined;
     data.pcs = undefined;
     const pub = await readPublicSnapshot(d.sheet);
-    return showDurationStep(d, q.chat_id, q.message_id, user.id, data, pub);
+    return showDurationStep(d, q.chat_id, q.message_id, user, data, pub);
   }
 
   // Крок 4: Тривалість
@@ -1146,15 +1186,15 @@ async function handleClientCallback(
       preferredPcs: data.preferredPcs,
     });
     if (!pcs) {
-      await answer({ toast: "Ці ПК щойно зайняли" });
+      await answer({ toast: t.justTakenToast });
       return showTimeStep(
         d,
         q.chat_id,
         q.message_id,
-        user.id,
+        user,
         data,
         pub,
-        "⚠️ На обрану тривалість ці ПК щойно зайняли. Оберіть інший час:",
+        t.durationTaken,
       );
     }
     await answer({});
@@ -1166,13 +1206,13 @@ async function handleClientCallback(
   // Крок 5: Ім'я
   if (dataStr === "c:nm:tg") {
     const tgName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
-    if (!tgName) return answer({ toast: "Введіть ім'я вручну" });
+    if (!tgName) return answer({ toast: t.enterNameManually });
     await answer({});
     data.name = tgName.slice(0, 60);
     const settings = await loadSettings(d.sheet);
     if (data.editing && data.contact) {
       data.editing = false;
-      return showConfirmStep(d, q.chat_id, q.message_id, user.id, data, settings);
+      return showConfirmStep(d, q.chat_id, q.message_id, user, data, settings);
     }
     return showContactStep(d, q.chat_id, q.message_id, user, data, settings);
   }
@@ -1181,12 +1221,12 @@ async function handleClientCallback(
     await answer({});
     const settings = await loadSettings(d.sheet);
     await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "name_input", data });
-    const head = headerSummary(data, settings.pcList);
-    await editWizard(d, q.chat_id, q.message_id, `${head}\n\n✏️ <b>Надішліть ваше ім'я</b> повідомленням у чат:`, {
+    const head = headerSummary(data, settings.pcList, user.lang);
+    await editWizard(d, q.chat_id, q.message_id, `${head}\n\n${t.sendName}`, {
       inline_keyboard: [
         [
-          { text: "⬅️ Назад", callback_data: "c:back" },
-          { text: "❌ Скасувати", callback_data: "c:cancel" },
+          { text: t.back, callback_data: "c:back" },
+          { text: t.cancel, callback_data: "c:cancel" },
         ],
       ],
     });
@@ -1195,12 +1235,12 @@ async function handleClientCallback(
 
   // Крок 6: Контакт
   if (dataStr === "c:ct:skip") {
-    if (!user.username) return answer({ toast: "Потрібен номер телефону" });
+    if (!user.username) return answer({ toast: t.phoneRequired });
     await answer({});
     data.contact = `@${user.username}`;
     data.editing = false;
     const settings = await loadSettings(d.sheet);
-    return showConfirmStep(d, q.chat_id, q.message_id, user.id, data, settings);
+    return showConfirmStep(d, q.chat_id, q.message_id, user, data, settings);
   }
 
   if (dataStr === "c:ct:phone") {
@@ -1213,8 +1253,8 @@ async function handleClientCallback(
   if (dataStr === "c:edit") {
     await answer({});
     const settings = await loadSettings(d.sheet);
-    const details = clientConfirmDetails(viewOf(data), settings.pcList);
-    await editWizard(d, q.chat_id, q.message_id, `✏️ <b>Що бажаєте змінити?</b>\n\n${details}`, clientEditMenuKeyboard());
+    const details = clientConfirmDetails(viewOf(data), settings.pcList, user.lang);
+    await editWizard(d, q.chat_id, q.message_id, `${t.whatToChange}\n\n${details}`, clientEditMenuKeyboard(user.lang));
     return;
   }
 
@@ -1222,19 +1262,19 @@ async function handleClientCallback(
     const what = dataStr.slice("c:ed:".length);
     await answer({});
     const settings = await loadSettings(d.sheet);
-    if (what === "back") return showConfirmStep(d, q.chat_id, q.message_id, user.id, data, settings);
+    if (what === "back") return showConfirmStep(d, q.chat_id, q.message_id, user, data, settings);
     if (what === "date") {
       data.editing = false;
-      return showDateStep(d, q.chat_id, q.message_id, user.id, data, settings);
+      return showDateStep(d, q.chat_id, q.message_id, user, data, settings);
     }
     if (what === "zone") {
       data.editing = false;
-      return showZoneStep(d, q.chat_id, q.message_id, user.id, data, settings);
+      return showZoneStep(d, q.chat_id, q.message_id, user, data, settings);
     }
     if (what === "time") {
       data.editing = false;
       const pub = await readPublicSnapshot(d.sheet);
-      return showTimeStep(d, q.chat_id, q.message_id, user.id, data, pub);
+      return showTimeStep(d, q.chat_id, q.message_id, user, data, pub);
     }
     if (what === "name") {
       data.editing = true;
@@ -1257,11 +1297,12 @@ export async function onClientText(
   msg: { chat_id: number; message_id: number; text: string; chat_type?: string },
   user: ClientUser,
 ): Promise<void> {
+  const t = tr(user.lang);
   if ((msg.chat_type ?? "private") !== "private") return;
   const session = await getClientSession(d.db, user.id);
   if (!session || !session.message_id || !["name_input", "phone_input"].includes(session.step)) {
-    await d.api.sendMessage(msg.chat_id, "Користуйтесь кнопками меню нижче 👇", {
-      reply_markup: clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)),
+    await d.api.sendMessage(msg.chat_id, t.useMenu, {
+      reply_markup: clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env), user.lang),
     });
     return;
   }
@@ -1273,12 +1314,12 @@ export async function onClientText(
   if (session.step === "name_input") {
     const clean = msg.text.trim();
     if (!clean || clean === "-") {
-      const head = headerSummary(data, settings.pcList);
-      await editWizard(d, msg.chat_id, session.message_id, `${head}\n\n⚠️ Ім'я не може бути порожнім. Напишіть ваше ім'я:`, {
+      const head = headerSummary(data, settings.pcList, user.lang);
+      await editWizard(d, msg.chat_id, session.message_id, `${head}\n\n${t.nameEmpty}`, {
         inline_keyboard: [
           [
-            { text: "⬅️ Назад", callback_data: "c:back" },
-            { text: "❌ Скасувати", callback_data: "c:cancel" },
+            { text: t.back, callback_data: "c:back" },
+            { text: t.cancel, callback_data: "c:cancel" },
           ],
         ],
       });
@@ -1287,7 +1328,7 @@ export async function onClientText(
     data.name = clean.slice(0, 60);
     if (data.editing && data.contact) {
       data.editing = false;
-      return showConfirmStep(d, msg.chat_id, session.message_id, user.id, data, settings);
+      return showConfirmStep(d, msg.chat_id, session.message_id, user, data, settings);
     }
     return showContactStep(d, msg.chat_id, session.message_id, user, data, settings);
   }
@@ -1303,14 +1344,14 @@ export async function onClientText(
       user,
       data,
       settings,
-      "⚠️ Некоректний номер телефону. Введіть від 9 до 15 цифр (напр. <code>+48 501 234 567</code>) або поділіться контактом кнопкою нижче:",
+      t.badPhone,
     );
   }
   await cleanupPhonePrompt(d, msg.chat_id, data);
   const phone = raw.slice(0, 30);
   data.contact = user.username ? `@${user.username}, ${phone}` : phone;
   data.editing = false;
-  return showConfirmStep(d, msg.chat_id, session.message_id, user.id, data, settings);
+  return showConfirmStep(d, msg.chat_id, session.message_id, user, data, settings);
 }
 
 export async function onClientContact(
@@ -1329,5 +1370,5 @@ export async function onClientContact(
   data.contact = user.username ? `@${user.username}, ${phone}` : phone;
   data.editing = false;
   const settings = await loadSettings(d.sheet);
-  await showConfirmStep(d, msg.chat_id, session.message_id, user.id, data, settings);
+  await showConfirmStep(d, msg.chat_id, session.message_id, user, data, settings);
 }

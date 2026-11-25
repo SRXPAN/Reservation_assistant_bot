@@ -22,6 +22,17 @@ import {
 } from "./admin_panel";
 import { onClientCallback, onClientContact, onClientStart, onClientText, type ClientUser } from "./client_flow";
 import { getBotUsername, getConfig, type Env } from "./config";
+import {
+  PUBLIC_ENTRY_BUTTONS,
+  PUBLIC_ENTRY_TEXT,
+  PUBLIC_REDIRECT_BUTTON,
+  PUBLIC_REDIRECT_TEXT,
+  chooseLang,
+  detectLang,
+  isLang,
+  resolveLang,
+  tr,
+} from "./i18n";
 import { auditText, type Deps } from "./flow";
 import { safeError } from "./log";
 import { onAttendance } from "./reminders";
@@ -45,11 +56,6 @@ const panelUser = (ctx: Context): PanelUser => {
   return { id: u.id, name: displayName(u), username: u.username };
 };
 
-const clientUser = (ctx: Context): ClientUser => {
-  const u = ctx.from!;
-  return { id: u.id, first_name: u.first_name, last_name: u.last_name, username: u.username, displayName: displayName(u) };
-};
-
 /** Гілка повідомлення: для тем — message_thread_id, для «General» і звичайних груп — null. */
 const threadOf = (m: Pick<Message, "is_topic_message" | "message_thread_id"> | undefined): number | null =>
   m?.is_topic_message && m.message_thread_id ? m.message_thread_id : null;
@@ -57,17 +63,15 @@ const threadOf = (m: Pick<Message, "is_topic_message" | "message_thread_id"> | u
 const inBinding = (b: Binding | null, chatId: number | undefined, thread: number | null) =>
   !!b && b.chat_id === chatId && b.thread_id === thread;
 
-/** Закріплене повідомлення в публічній гілці: лише вхід у приватний чат з ботом. */
-export const MENU_TEXT = [
-  "📌 <b>Бронювання ПК</b>",
-  "Натисніть кнопку нижче — бронь робиться в особистих повідомленнях з ботом.",
-  "🔒 Ваші дані бачите тільки ви та адміністрація клубу.",
-].join("\n");
+/** Закріплене повідомлення в публічній гілці (4 мови): лише вхід у приватний чат з ботом. */
+export const MENU_TEXT = PUBLIC_ENTRY_TEXT;
 
-/** Кнопка переходу в ЛС бота для закріпленого повідомлення. */
-export const entryKeyboard = (username: string | null) => ({
-  inline_keyboard: username ? [[{ text: "📅 Забронювати ПК", url: `https://t.me/${username}?start=book` }]] : [],
-});
+/** Кнопки мов (2×2): кожна відкриває ЛС бота одразу потрібною мовою (?start=book_pl тощо). */
+export const entryKeyboard = (username: string | null) => {
+  if (!username) return { inline_keyboard: [] };
+  const btns = PUBLIC_ENTRY_BUTTONS.map((b) => ({ text: b.text, url: `https://t.me/${username}?start=book_${b.lang}` }));
+  return { inline_keyboard: [btns.slice(0, 2), btns.slice(2, 4)] };
+};
 
 /** Кнопки старого адмін-меню і старих карток (до адмін-панелі). */
 const LEGACY_BUTTON = /^(m:|nd:|p:|[sefwkcdbuRXD]\|)/;
@@ -86,6 +90,12 @@ export function createBot(env: Env, opts: BotOptions): Bot {
   };
   const isOwner = (ctx: Context) => ctx.from?.id === config.ownerId;
   const isAdmin = (userId: number | undefined) => isAdminAsync(env.DB, userId, env);
+  /** Клієнт з мовою інтерфейсу (обрана ним або з налаштувань Telegram). */
+  const clientUser = async (ctx: Context): Promise<ClientUser> => {
+    const u = ctx.from!;
+    const lang = await resolveLang(env.DB, u.id, u.language_code);
+    return { id: u.id, first_name: u.first_name, last_name: u.last_name, username: u.username, displayName: displayName(u), lang };
+  };
   const entryMarkup = () => entryKeyboard(getBotUsername(env, bot.botInfo.username));
 
   /** Чи це закритий адмін-чат (ADMIN_CHAT_ID / ADMIN_THREAD_ID). */
@@ -100,11 +110,8 @@ export function createBot(env: Env, opts: BotOptions): Bot {
   /** Перенаправлення з публічної групи в приватні повідомлення бота без розкриття жодних броней. */
   async function replyDmRedirect(ctx: Context, thread: number | null) {
     const username = getBotUsername(env, ctx.me?.username);
-    const text = "🔒 Бронювання ПК та перегляд вільних місць доступні лише в особистих повідомленнях бота.";
-    const reply_markup = username
-      ? { inline_keyboard: [[{ text: "💬 Перейти в особисті повідомлення", url: `https://t.me/${username}?start=book` }]] }
-      : undefined;
-    await ctx.reply(text, { message_thread_id: thread ?? undefined, reply_markup });
+    const reply_markup = username ? { inline_keyboard: [[{ text: PUBLIC_REDIRECT_BUTTON, url: `https://t.me/${username}?start=book` }]] } : undefined;
+    await ctx.reply(PUBLIC_REDIRECT_TEXT, { message_thread_id: thread ?? undefined, reply_markup });
   }
 
   function mentionsBot(text: string, ctx: Context): boolean {
@@ -150,7 +157,10 @@ export function createBot(env: Env, opts: BotOptions): Bot {
         if (payload.startsWith("day_") && Number.isInteger(Number(payload.slice(4)))) return sendDayList(deps, panelUser(ctx), Number(payload.slice(4)));
         return sendAdminHome(deps, panelUser(ctx));
       }
-      await onClientStart(deps, clientUser(ctx), chat.type);
+      // Кнопка мови в публічній гілці: ?start=book_pl → одразу польською.
+      const chosen = /^book_([a-z]{2})$/.exec(payload)?.[1];
+      if (isLang(chosen) && ctx.from) await chooseLang(env.DB, ctx.from.id, chosen);
+      await onClientStart(deps, await clientUser(ctx), chat.type);
       return;
     }
     const thread = threadOf(ctx.msg);
@@ -193,7 +203,7 @@ export function createBot(env: Env, opts: BotOptions): Bot {
       return;
     }
     if (!(await isAdmin(ctx.from?.id))) {
-      await ctx.reply("⛔ Команда доступна лише адміністраторам.");
+      await ctx.reply(tr((await clientUser(ctx)).lang).adminsOnly);
       return;
     }
     await sendAdminHome(deps, panelUser(ctx));
@@ -254,9 +264,9 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     const q = { data, chat_id: msg.chat.id, message_id: msg.message_id };
 
     if (data.startsWith("c:") || data.startsWith("inv:")) {
-      if (msg.chat.type !== "private") return answer({ toast: "Доступно лише в особистих повідомленнях." });
+      if (msg.chat.type !== "private") return answer({ toast: tr(detectLang(ctx.from.language_code)).onlyPrivate });
       if (data.startsWith("inv:")) await onInviteAccept(deps, q, panelUser(ctx), data.slice(4), answer);
-      else await onClientCallback(deps, { ...q, chat_type: msg.chat.type }, clientUser(ctx), answer);
+      else await onClientCallback(deps, { ...q, chat_type: msg.chat.type }, await clientUser(ctx), answer);
       return finish();
     }
 
@@ -289,7 +299,7 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     await onClientContact(
       deps,
       { chat_id: ctx.chat.id, message_id: ctx.msg.message_id, phone_number: ctx.msg.contact.phone_number, chat_type: ctx.chat.type },
-      clientUser(ctx),
+      await clientUser(ctx),
     );
   });
 
@@ -310,7 +320,7 @@ export function createBot(env: Env, opts: BotOptions): Bot {
         const handled = await onAdminReply(deps, { chat_id: ctx.chat.id, message_id: ctx.msg.message_id, reply_to: reply.message_id, text }, panelUser(ctx));
         if (handled) return;
       }
-      await onClientText(deps, { chat_id: ctx.chat.id, message_id: ctx.msg.message_id, text, chat_type: ctx.chat.type }, clientUser(ctx));
+      await onClientText(deps, { chat_id: ctx.chat.id, message_id: ctx.msg.message_id, text, chat_type: ctx.chat.type }, await clientUser(ctx));
       return;
     }
 

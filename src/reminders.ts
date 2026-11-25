@@ -5,6 +5,7 @@ import { esc } from "./card";
 import { isAdminAsync } from "./admins";
 import { deepLink, type Env } from "./config";
 import type { Deps, Who } from "./flow";
+import { storedLang, tr, type Lang } from "./i18n";
 import { safeError } from "./log";
 import {
   clientReminderText,
@@ -119,7 +120,8 @@ export async function runReminders(d: Deps): Promise<RunResult> {
   const clientOwners = await listActiveClientBookingOwners(d.db, botIds);
   const clientActions = planClientReminders({ entries, clientOwners, now, sent: sentSet });
   for (const ca of clientActions) {
-    const text = clientReminderText(ca, snap.settings.pcList);
+    const lang = await storedLang(d.db, ca.clientTgId);
+    const text = clientReminderText(ca, snap.settings.pcList, lang);
     const res = await d.db
       .prepare("INSERT OR IGNORE INTO sent_reminders (key, kind, booking_id, text) VALUES (?1, 'reminder', ?2, ?3)")
       .bind(ca.key, ca.entry.id, text)
@@ -129,7 +131,7 @@ export async function runReminders(d: Deps): Promise<RunResult> {
       const msg = await d.api.sendMessage(ca.clientTgId, text, {
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
-        reply_markup: clientReminderKeyboard(ca.entry.id),
+        reply_markup: clientReminderKeyboard(ca.entry.id, lang),
       });
       await d.db.prepare("UPDATE sent_reminders SET chat_id = ?2, message_id = ?3 WHERE key = ?1").bind(ca.key, ca.clientTgId, msg.message_id).run();
       sent++;
@@ -146,11 +148,11 @@ export async function runReminders(d: Deps): Promise<RunResult> {
   return channel ? { sent, failed } : { sent, failed, skipped: "адмін-чат не задано (ADMIN_CHAT_ID) — лише нагадування клієнтам у ЛС" };
 }
 
-export const clientReminderKeyboard = (bookingId: string) => ({
+export const clientReminderKeyboard = (bookingId: string, lang: Lang = "uk") => ({
   inline_keyboard: [
     [
-      { text: "👍 Буду вчасно", callback_data: `c:rem:ok:${bookingId}` },
-      { text: "❌ Скасувати бронь", callback_data: `c:rem:can:${bookingId}` },
+      { text: tr(lang).onTime, callback_data: `c:rem:ok:${bookingId}` },
+      { text: tr(lang).cancelBooking, callback_data: `c:rem:can:${bookingId}` },
     ],
   ],
 });
@@ -232,13 +234,15 @@ export async function onClientReminderConfirm(
   q: { chat_id: number; message_id: number },
   who: Who,
   answer: (r: { toast?: string; alert?: boolean }) => Promise<void>,
+  lang: Lang = "uk",
 ): Promise<void> {
+  const t = tr(lang);
   const owner = await getAuthorizedClientBooking(d.db, bookingId, who.id, d.env);
   if (!owner) {
-    await answer({ toast: "Бронь недоступна." });
+    await answer({ toast: t.unavailable });
     return;
   }
-  await answer({ toast: "Підтверджую…" });
+  await answer({ toast: t.confirming });
 
   const z = zonedNow(d.env.TZ || "Europe/Warsaw", d.now ? d.now() : new Date());
   const at = formatHHMM(z.minutes);
@@ -251,21 +255,20 @@ export async function onClientReminderConfirm(
       (bookings) => bookings.filter((b) => b.botId === bookingId),
       (note) => withClientConfirm(note, at),
     );
-    if (!rows.length) error = "Броні в таблиці вже немає.";
+    if (!rows.length) error = t.remGone;
   } catch (err) {
-    error = `Не вдалося оновити: ${err instanceof Error ? err.message : String(err)}`;
+    console.error("Підтвердження клієнта", bookingId, safeError(err));
+    error = t.remFailed;
   }
 
   const savedRow = await d.db
     .prepare("SELECT text FROM sent_reminders WHERE chat_id = ?1 AND message_id = ?2")
     .bind(q.chat_id, q.message_id)
     .first<{ text: string | null }>();
-  const baseText = savedRow?.text ?? "⏰ Нагадування про вашу бронь";
+  const baseText = savedRow?.text ?? t.remDefault;
 
-  const statusLine = error ? `❗ ${esc(error)}` : `👍 Підтверджено о ${at}! Чекаємо на вас.`;
-  const markup = error
-    ? { inline_keyboard: [] }
-    : { inline_keyboard: [[{ text: "❌ Скасувати бронь", callback_data: `c:rem:can:${bookingId}` }]] };
+  const statusLine = error ? `❗ ${esc(error)}` : t.remConfirmed(at);
+  const markup = error ? { inline_keyboard: [] } : { inline_keyboard: [[{ text: t.cancelBooking, callback_data: `c:rem:can:${bookingId}` }]] };
 
   await d.api
     .editMessageText(q.chat_id, q.message_id, `${baseText}\n\n${statusLine}`, {

@@ -6,6 +6,7 @@
 
 import { esc, pcsLabel } from "./card";
 import { windowOf, type DaySchedule } from "./hours";
+import { tr, type Lang } from "./i18n";
 import { MIN_PER_DAY, formatHHMM } from "./time";
 import type { Entry } from "./views";
 
@@ -130,13 +131,12 @@ export function planClientReminders(input: ClientPlanInput): ClientReminderActio
   return actions;
 }
 
-export function clientReminderText(a: Pick<ClientReminderAction, "entry" | "minutesLeft" | "started">, pcList: number[]): string {
+/** Нагадування клієнту його мовою. */
+export function clientReminderText(a: Pick<ClientReminderAction, "entry" | "minutesLeft" | "started">, pcList: number[], lang: Lang = "uk"): string {
   const e = a.entry;
-  const pcs = pcsLabel(e.pcs, pcList);
-  if (a.started) {
-    return `⏰ Нагадуємо: ваша бронь ${pcs} уже почалась (${formatHHMM(e.start)}–${formatHHMM(e.end)}). Все в силі?`;
-  }
-  return `⏰ Нагадуємо: ваша бронь ${pcs} починається о ${formatHHMM(e.start)} (через ${a.minutesLeft} хв). Все в силі?`;
+  const t = tr(lang);
+  const pcs = pcsLabel(e.pcs, pcList, lang);
+  return a.started ? t.remStarted(pcs, formatHHMM(e.start), formatHHMM(e.end)) : t.remSoon(pcs, formatHHMM(e.start), a.minutesLeft);
 }
 
 const CLIENT_CONFIRM_RX = /\s*(?:·\s*)?клієнт підтвердив \([^)]*\)/gu;

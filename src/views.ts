@@ -9,7 +9,8 @@ import {
   type PublicSlotSummary,
   type SheetBooking,
 } from "./bookings";
-import { esc, pcsLabel } from "./card";
+import { esc, pcsLabel, weekdayShort } from "./card";
+import { tr, type Lang } from "./i18n";
 import { openWindowAt, windowOf, type DaySchedule } from "./hours";
 import { MIN_PER_DAY, WEEKDAY_SHORT, formatHHMM, serialToDate, weekdayIndex } from "./time";
 
@@ -110,7 +111,13 @@ export function publicAvailabilityView(
   busySlots: readonly PublicSlotSummary[],
   s: ViewSettings & { zones: Record<number, string> },
   now: number,
+  lang: Lang = "uk",
 ): string {
+  const t = tr(lang);
+  const title = (serial: number) => {
+    const { d, m } = serialToDate(serial);
+    return `${weekdayShort(serial, lang)} ${String(d).padStart(2, "0")}.${String(m).padStart(2, "0")}`;
+  };
   const window = openWindowAt(s.schedule, now);
   if (!window) {
     let next: number | null = null;
@@ -118,7 +125,7 @@ export function publicAvailabilityView(
       const w = windowOf(s.schedule, day);
       if (w.end > w.start && w.start > now) next = w.start;
     }
-    return `🔒 Клуб зараз зачинений.${next !== null ? ` Відкриття: ${dayTitle(Math.floor(next / MIN_PER_DAY))} о ${formatHHMM(next)}.` : ""}`;
+    return `${t.closedNow}${next !== null ? t.opensAt(title(Math.floor(next / MIN_PER_DAY)), formatHHMM(next)) : ""}`;
   }
 
   const busyNow = new Set<number>();
@@ -130,16 +137,16 @@ export function publicAvailabilityView(
   }
 
   const zones = availableZones(s.pcList, s.zones);
-  const lines = [`🟢 <b>Вільні місця зараз</b> · ${dayTitle(Math.floor(now / MIN_PER_DAY))} ${formatHHMM(now)}`];
+  const lines = [`${t.freeNowTitle} · ${title(Math.floor(now / MIN_PER_DAY))} ${formatHHMM(now)}`];
   if (!zones.length) {
     const free = s.pcList.filter((pc) => !busyNow.has(pc)).length;
-    lines.push(`• Вільно ${free} з ${s.pcList.length} ПК`);
+    lines.push(`• ${t.freeTotal(free, s.pcList.length)}`);
     return lines.join("\n");
   }
   for (const z of zones) {
     const zPcs = zonePCs(s.pcList, s.zones, z);
     const free = zPcs.filter((pc) => !busyNow.has(pc)).length;
-    lines.push(`• <b>${esc(z)}:</b> вільно ${free} з ${zPcs.length} ПК`);
+    lines.push(`• <b>${esc(z)}:</b> ${t.freeOf(free, zPcs.length)}`);
   }
   return lines.join("\n");
 }

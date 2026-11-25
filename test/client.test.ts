@@ -181,7 +181,7 @@ describe("клієнтський самозапис у ЛС", () => {
     await sendPm("/start", { username: "alex" });
     const startMsg = last("sendMessage");
     expect(startMsg.payload.chat_id).toBe(CLIENT_1);
-    expect(buttons(startMsg)).toEqual(["c:book", "c:my", "c:info"]);
+    expect(buttons(startMsg)).toEqual(["c:book", "c:my", "c:info", "c:lang"]);
 
     calls = [];
     // Навіть якщо текст схожий на адмінську бронь — в ЛС парсер не запускається.

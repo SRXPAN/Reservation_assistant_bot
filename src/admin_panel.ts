@@ -52,6 +52,7 @@ import { botIdOf, deepLink, sheetUrl } from "./config";
 import { LockBusyError } from "./db";
 import type { CallbackResult, Deps } from "./flow";
 import { windowOf } from "./hours";
+import { storedLang, tr, type Lang } from "./i18n";
 import { safeError } from "./log";
 import { withAttendance } from "./notify";
 import {
@@ -379,22 +380,27 @@ function changeProblem(err: unknown): string | null {
   return null;
 }
 
-/** Повідомити клієнта (якщо бронь його) про зміну чи скасування адміністратором. */
-async function tellClient(d: Deps, id: string, text: string) {
+/** Повідомити клієнта (якщо бронь його) про зміну чи скасування адміністратором — його мовою. */
+async function tellClient(d: Deps, id: string, text: (lang: Lang) => string) {
   const owner = await getActiveClientBookingById(d.db, id);
   if (!owner) return false;
+  const lang = await storedLang(d.db, owner.client_tg_id);
   await d.api
-    .sendMessage(owner.client_tg_id, text, {
+    .sendMessage(owner.client_tg_id, text(lang), {
       parse_mode: "HTML",
-      reply_markup: kb([btn("📋 Мої броні", "c:my")]),
+      reply_markup: kb([btn(tr(lang).myBookings, "c:my")]),
       link_preview_options: { is_disabled: true },
     })
     .catch((err) => console.error("Повідомлення клієнту від адміна", id, safeError(err)));
   return true;
 }
 
-const clientView = (e: CardData, s: Settings) =>
-  clientConfirmDetails({ startAbs: e.start, durationMin: e.end - e.start, zone: zoneOf(e.pcs, s) || "—", pcs: e.pcs, name: e.name, contact: e.contact || "—" }, s.pcList);
+const clientView = (e: CardData, s: Settings, lang: Lang) =>
+  clientConfirmDetails(
+    { startAbs: e.start, durationMin: e.end - e.start, zone: zoneOf(e.pcs, s) || "—", pcs: e.pcs, name: e.name, contact: e.contact || "—" },
+    s.pcList,
+    lang,
+  );
 
 /** Застосувати зміну до броні й показати результат у картці. */
 async function applyChange(c: Ctx, id: string, field: string, change: (cur: NewBooking) => NewBooking) {
@@ -403,7 +409,7 @@ async function applyChange(c: Ctx, id: string, field: string, change: (cur: NewB
     const { before, after } = await changeBooking(c.d.sheet, id, s, change);
     const card = fromNew(id, after);
     await audit(c.d.db, { user_id: c.user.id, user_name: c.user.name, action: "admin_edit", card_id: id, details: { field, before, after } });
-    const told = await tellClient(c.d, id, `ℹ️ <b>Адміністратор змінив вашу бронь.</b> Нові дані:\n\n${clientView(card, s)}`);
+    const told = await tellClient(c.d, id, (lang) => `${tr(lang).changedByAdmin}\n\n${clientView(card, s, lang)}`);
     await renderCard(c, card, s, `✅ Збережено.${told ? " Клієнту надіслано повідомлення." : ""}`);
   } catch (err) {
     const problem = changeProblem(err);
@@ -610,7 +616,7 @@ async function doCancel(c: Ctx, id: string) {
   if (!rows.length) return void (await show(c, GONE_TEXT, back));
   let told = false;
   if (kind === "client") {
-    told = await tellClient(c.d, id, `❌ <b>Вашу бронь скасовано адміністратором.</b>\n\n${clientView(e, s)}\n\nЯкщо це помилка — зв'яжіться з клубом.`);
+    told = await tellClient(c.d, id, (lang) => `${tr(lang).cancelledByAdmin}\n\n${clientView(e, s, lang)}\n\n${tr(lang).contactClub}`);
     await markClientBookingCancelled(c.d.db, id);
   }
   await audit(c.d.db, { user_id: c.user.id, user_name: c.user.name, action: kind === "block" ? "admin_unblock" : "admin_cancel", card_id: id, details: { rows } });

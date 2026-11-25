@@ -7,7 +7,7 @@ import { parseBookingRows } from "../src/bookings";
 import { createBot } from "../src/bot";
 import type { Env } from "../src/config";
 import { resetTokenMemory } from "../src/google";
-import { runCron } from "../src/index";
+import { refreshPublicEntry, runCron } from "../src/index";
 import { BOOKINGS, SETTINGS } from "../src/sheet";
 import { dateToSerial } from "../src/time";
 import { FakeGoogle, makeServiceAccountKey } from "./fakeSheets";
@@ -28,6 +28,8 @@ const THU = dateToSerial(2026, 11, 19);
 const FRI = THU + 1;
 const SHEET_URL = "https://docs.google.com/spreadsheets/d/SHEET/edit";
 const DM_LINK = "https://t.me/res_bot?start=book";
+/** Кнопки мов у закріпленому повідомленні гілки. */
+const LANG_LINKS = ["uk", "pl", "en", "ru"].map((l) => `https://t.me/res_bot?start=book_${l}`);
 
 let rawKey: string;
 beforeAll(async () => {
@@ -178,7 +180,7 @@ describe("публічна гілка: лише кнопка переходу в
     expect(calls).toEqual([]);
 
     await send("/start", { from: ADMIN });
-    expect(last("sendMessage").payload.text).toContain("доступні лише в особистих повідомленнях");
+    expect(last("sendMessage").payload.text).toContain("лише в особистих повідомленнях");
     expect(buttons(last("sendMessage"))).toEqual([DM_LINK]);
 
     // Власник пише анонімно від імені групи — Telegram підставляє службовий акаунт.
@@ -199,8 +201,18 @@ describe("публічна гілка: лише кнопка переходу в
     expect(menu.payload.message_thread_id).toBe(THREAD);
     expect(menu.payload.text).toContain("Бронювання ПК");
     expect(menu.payload.text).toContain("особистих повідомленнях");
-    // Лише URL-кнопка в ЛС — жодних адмінських callback-кнопок.
-    expect(menu.payload.reply_markup.inline_keyboard).toEqual([[{ text: "📅 Забронювати ПК", url: DM_LINK }]]);
+    // Лише URL-кнопки в ЛС (по одній на мову) — жодних адмінських callback-кнопок.
+    expect(menu.payload.reply_markup.inline_keyboard).toEqual([
+      [
+        { text: "🇺🇦 Забронювати ПК", url: LANG_LINKS[0] },
+        { text: "🇵🇱 Zarezerwuj PC", url: LANG_LINKS[1] },
+      ],
+      [
+        { text: "🇬🇧 Book a PC", url: LANG_LINKS[2] },
+        { text: "🇷🇺 Забронировать ПК", url: LANG_LINKS[3] },
+      ],
+    ]);
+    for (const phrase of ["Натисніть кнопку своєю мовою", "Kliknij przycisk", "Tap the button", "Нажмите кнопку"]) expect(menu.payload.text).toContain(phrase);
     expect(last("pinChatMessage").payload.message_id).toBe(msgId);
   });
 
@@ -209,7 +221,22 @@ describe("публічна гілка: лише кнопка переходу в
     await send("/start", { from: OWNER });
     const edit = last("editMessageText");
     expect(edit.payload.text).toContain("Бронювання ПК");
-    expect(buttons(edit)).toEqual([DM_LINK]);
+    expect(buttons(edit)).toEqual(LANG_LINKS);
+    expect(calls.some((c) => c.method === "sendMessage")).toBe(false);
+  });
+
+  it("після оновлення бота (/setup) закріплене повідомлення в гілці редагується на новий текст і кнопки мов; нічого нового не надсилається", async () => {
+    const api = new Api(env.BOT_TOKEN);
+    fakeTelegram(api);
+    expect(await refreshPublicEntry(env, api, "res_bot")).toContain("не прив'язано");
+    await bind();
+    const pinned = (await env.DB.prepare("SELECT value FROM kv WHERE key = 'binding'").first<{ value: string }>())!;
+    const { menu_message_id } = JSON.parse(pinned.value) as { menu_message_id: number };
+    expect(await refreshPublicEntry(env, api, "res_bot")).toBe("оновлено");
+    const edit = last("editMessageText");
+    expect(edit.payload).toMatchObject({ chat_id: CHAT, message_id: menu_message_id });
+    expect(edit.payload.text).toContain("Rezerwacja PC");
+    expect(buttons(edit)).toEqual(LANG_LINKS);
     expect(calls.some((c) => c.method === "sendMessage")).toBe(false);
   });
 

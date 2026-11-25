@@ -1,7 +1,7 @@
 import { Api } from "grammy";
 import type { Update } from "grammy/types";
-import { createBot } from "./bot";
-import type { Env } from "./config";
+import { MENU_TEXT, createBot, entryKeyboard } from "./bot";
+import { getBotUsername, type Env } from "./config";
 import type { Deps } from "./flow";
 import { safeError } from "./log";
 import { runReminders, type RunResult } from "./reminders";
@@ -54,6 +54,27 @@ function cronDeps(env: Env, deadline: number, inject: Inject): Deps {
   };
 }
 
+/**
+ * Після оновлення бота — оновити текст і кнопки вже закріпленого повідомлення в публічній гілці.
+ * Лише редагує наявне повідомлення бота; нічого нового в групу не надсилає (для цього — /start власника в гілці).
+ */
+export async function refreshPublicEntry(env: Env, api: Api, username: string): Promise<string> {
+  const binding = await getBinding(env.DB);
+  if (!binding?.menu_message_id) return "гілку не прив'язано — власнику: /start у гілці «Reservation»";
+  try {
+    await api.editMessageText(binding.chat_id, binding.menu_message_id, MENU_TEXT, {
+      parse_mode: "HTML",
+      reply_markup: entryKeyboard(getBotUsername(env, username)),
+      link_preview_options: { is_disabled: true },
+    });
+    return "оновлено";
+  } catch (err) {
+    if (String(err).includes("message is not modified")) return "без змін";
+    console.warn("Оновлення закріпленого повідомлення", safeError(err));
+    return "не вдалося — власнику: /start у гілці «Reservation»";
+  }
+}
+
 /** Усе, що робить Cron кожні 5 хв: нагадування клієнтам у ЛС, нагадування і зведення в адмін-чат. */
 export async function runCron(env: Env, inject: Inject = {}): Promise<{ reminders: RunResult }> {
   const deadline = Date.now() + CRON_BUDGET_MS;
@@ -87,6 +108,14 @@ export default {
       const api = new Api(env.BOT_TOKEN);
       await api.setWebhook(`${url.origin}/webhook`, { secret_token: env.WEBHOOK_SECRET, allowed_updates: ALLOWED_UPDATES });
       await api.setMyCommands([{ command: "start", description: "Меню бронювання" }]);
+      // Опис /start мовою інтерфейсу Telegram користувача.
+      for (const [language_code, description] of [
+        ["pl", "Menu rezerwacji"],
+        ["en", "Booking menu"],
+        ["ru", "Меню бронирования"],
+      ] as const) {
+        await api.setMyCommands([{ command: "start", description }], { language_code }).catch(() => {});
+      }
       // Власнику в його ЛС — ще й /admin (іншим адмінам бот додає його сам, коли їх додають кнопками).
       await api.setMyCommands(
         [
@@ -96,8 +125,9 @@ export default {
         { scope: { type: "chat", chat_id: Number(env.OWNER_ID) } },
       ).catch(() => {});
       const me = await api.getMe();
+      const public_entry = await refreshPublicEntry(env, api, me.username);
       // Скопіюйте bot_info у BOT_INFO в wrangler.toml, щоб бот не викликав getMe на кожен запит.
-      return Response.json({ ok: true, webhook: `${url.origin}/webhook`, bot_info: JSON.stringify(me) });
+      return Response.json({ ok: true, webhook: `${url.origin}/webhook`, public_entry, bot_info: JSON.stringify(me) });
     }
 
     // Ручний запуск того самого, що робить Cron (без дублів — ті самі ключі).
