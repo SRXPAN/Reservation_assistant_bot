@@ -7,7 +7,7 @@ import { safeError } from "./log";
 
 export type Lang = "uk" | "pl" | "en" | "ru";
 export const LANGS: Lang[] = ["uk", "pl", "en", "ru"];
-export const LANG_BUTTON: Record<Lang, string> = { uk: "🇺🇦 Українська", pl: "🇵🇱 Polski", en: "🇬🇧 English", ru: "🇷🇺 Русский" };
+export const LANG_BUTTON: Record<Lang, string> = { uk: "🇺🇦 Українська", pl: "🇵🇱 Polski", en: "🇬🇧 English", ru: "🏳️ Русский" };
 
 export const isLang = (v: unknown): v is Lang => typeof v === "string" && (LANGS as string[]).includes(v);
 
@@ -697,9 +697,7 @@ export const PUBLIC_ENTRY_TEXT = [
   "🇺🇦 Натисніть кнопку своєю мовою — бронь робиться в особистих повідомленнях з ботом.",
   "🇵🇱 Kliknij przycisk w swoim języku — rezerwacja odbywa się w prywatnej wiadomości z botem.",
   "🇬🇧 Tap the button in your language — booking happens in a private chat with the bot.",
-  "🇷🇺 Нажмите кнопку на своём языке — бронь делается в личных сообщениях с ботом.",
-  "",
-  "🔒 Ваші дані бачите тільки ви та адміністрація клубу · Twoje dane widzisz tylko Ty i administracja · Only you and the club staff see your details · Ваши данные видите только вы и администрация.",
+  "🏳️ Нажмите кнопку на своём языке — бронь делается в личных сообщениях с ботом.",
 ].join("\n");
 
 /** Кнопки мов для закріпленого повідомлення: кожна відкриває бота одразу потрібною мовою. */
@@ -707,7 +705,7 @@ export const PUBLIC_ENTRY_BUTTONS: { lang: Lang; text: string }[] = [
   { lang: "uk", text: "🇺🇦 Забронювати ПК" },
   { lang: "pl", text: "🇵🇱 Zarezerwuj PC" },
   { lang: "en", text: "🇬🇧 Book a PC" },
-  { lang: "ru", text: "🇷🇺 Забронировать ПК" },
+  { lang: "ru", text: "🏳️ Забронировать ПК" },
 ];
 
 /** Відповідь у групі на команду чи згадку бота. */
@@ -715,6 +713,6 @@ export const PUBLIC_REDIRECT_TEXT = [
   "🔒 Бронювання ПК — лише в особистих повідомленнях бота.",
   "🇵🇱 Rezerwacja PC — tylko w prywatnej wiadomości z botem.",
   "🇬🇧 PC booking — in a private chat with the bot only.",
-  "🇷🇺 Бронирование ПК — только в личных сообщениях бота.",
+  "🏳️ Бронирование ПК — только в личных сообщениях бота.",
 ].join("\n");
 export const PUBLIC_REDIRECT_BUTTON = "💬 Відкрити бота · Otwórz bota · Open bot";

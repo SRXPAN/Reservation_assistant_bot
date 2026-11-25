@@ -209,7 +209,7 @@ describe("публічна гілка: лише кнопка переходу в
       ],
       [
         { text: "🇬🇧 Book a PC", url: LANG_LINKS[2] },
-        { text: "🇷🇺 Забронировать ПК", url: LANG_LINKS[3] },
+        { text: "🏳️ Забронировать ПК", url: LANG_LINKS[3] },
       ],
     ]);
     for (const phrase of ["Натисніть кнопку своєю мовою", "Kliknij przycisk", "Tap the button", "Нажмите кнопку"]) expect(menu.payload.text).toContain(phrase);
