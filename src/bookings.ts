@@ -219,6 +219,32 @@ export function rowValues(b: NewBooking, run: { first: number; last: number }): 
   ];
 }
 
+/**
+ * Короткий відбиток ручного рядка (без ID бота): щоб кнопка «відкрити бронь» не відкрила інший рядок,
+ * якщо таблицю тим часом пересортували. FNV-1a 32 біти, base36.
+ */
+export function rowFingerprint(b: Pick<SheetBooking, "date" | "pcB" | "pcC" | "from" | "to" | "name">): string {
+  const src = `${b.date}|${b.pcB}|${b.pcC}|${b.from}|${b.to}|${b.name}`;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < src.length; i++) {
+    h ^= src.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(36);
+}
+
+/** Поточні дані броні з її рядків (кілька рядків з одним ID → одна бронь). */
+export function bookingFromRows(rows: SheetBooking[], pcList: number[]): NewBooking | null {
+  const full = rows.map(complete).filter((b): b is CompleteBooking => !!b);
+  const first = full[0];
+  if (!first) return null;
+  const pcs = [...new Set(full.flatMap((b) => {
+    const inRange = pcsInRange(pcList, b.lo, b.hi);
+    return inRange.length ? inRange : [b.lo];
+  }))].sort((x, y) => x - y);
+  return { date: first.date, pcs, from: first.from, to: first.to, name: first.name, contact: first.contact, note: first.note };
+}
+
 /** Короткий унікальний ID броні для колонки U, напр. «R-mhq3k2x1-7f3a0c». */
 export function newBookingId(now: number = Date.now()): string {
   const rnd = crypto.getRandomValues(new Uint8Array(3));

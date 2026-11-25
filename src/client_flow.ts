@@ -39,6 +39,8 @@ import {
   type ClientConfirmView,
   type Keyboard,
 } from "./card";
+import { isAdminAsync } from "./admins";
+import { deepLink } from "./config";
 import { LockBusyError } from "./db";
 import type { CallbackResult, Deps } from "./flow";
 import { windowOf } from "./hours";
@@ -135,8 +137,14 @@ async function cleanupPhonePrompt(d: Deps, chatId: number, data: ClientWizardDat
   if (rm) await d.api.deleteMessage(chatId, rm.message_id).catch(() => {});
 }
 
+/** Кнопка-посилання в ЛС бота (адмін-панель): «Відкрити бронь», «Броні на цей день». */
+export function openInBotKeyboard(d: Pick<Deps, "env">, text: string, payload: string): Keyboard | undefined {
+  const url = deepLink(d.env, payload);
+  return url ? { inline_keyboard: [[{ text, url }]] } : undefined;
+}
+
 /** Повідомлення з персональними даними — лише в закритий адмін-чат (ADMIN_CHAT_ID); без нього — нікуди. */
-async function notifyAdmins(d: Deps, text: string) {
+export async function notifyAdmins(d: Deps, text: string, reply_markup?: Keyboard) {
   const channel = getAdminChannel(d.env);
   if (!channel) return;
   await d.api
@@ -144,6 +152,7 @@ async function notifyAdmins(d: Deps, text: string) {
       parse_mode: "HTML",
       message_thread_id: channel.thread_id ?? undefined,
       link_preview_options: { is_disabled: true },
+      reply_markup,
     })
     .catch((err) => console.error("Сповіщення адміну", safeError(err)));
 }
@@ -428,7 +437,8 @@ async function performClientCancel(
     card_id: bookingId,
   });
 
-  await notifyAdmins(d, adminClientCancelledText(authorized.booking, authorized.settings.pcList));
+  const day = businessDay(authorized.settings.schedule, authorized.booking.start);
+  await notifyAdmins(d, adminClientCancelledText(authorized.booking, authorized.settings.pcList), openInBotKeyboard(d, "📅 Броні на цей день", `day_${day}`));
   await editWizard(d, chatId, msgId, "🗑 <b>Бронь скасовано.</b>", {
     inline_keyboard: [
       [
@@ -496,10 +506,10 @@ async function assertClientLimit(d: Deps, fresh: SheetBooking[], userId: number,
   if (active.size >= MAX_CLIENT_BOOKINGS) throw new ClientLimitError();
 }
 
-type VerifyOutcome = { kind: "ok"; statuses: string[] } | { kind: "missing"; reason: string } | { kind: "later" };
+export type VerifyOutcome = { kind: "ok"; statuses: string[] } | { kind: "missing"; reason: string } | { kind: "later" };
 
-/** Перечитати бронь після запису (як verifyCard в адмінській гілці), у межах бюджету waitUntil. */
-async function verifyClientBooking(d: Deps, id: string, expected: number): Promise<VerifyOutcome> {
+/** Перечитати бронь після запису (U/K), у межах бюджету waitUntil. Спільне для клієнта й адмін-панелі. */
+export async function verifyWrittenBooking(d: Deps, id: string, expected: number): Promise<VerifyOutcome> {
   const budget = d.deadline - Date.now() - 1_500;
   if (budget < 3_000) return { kind: "later" };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -591,19 +601,27 @@ async function confirmClientBooking(
     editWizard(d, q.chat_id, q.message_id, text, kb).catch((err) => console.error("Повідомлення клієнту про бронь", id, safeError(err)));
   // Перечитування таблиці після запису йде ~17 с — показуємо бронь одразу, з явним статусом «перевіряється».
   await show(`✅ <b>Бронь записано!</b>\n\n${details}\n\n⏳ Перевіряю запис у таблиці…`, { inline_keyboard: [] });
-  await notifyAdmins(d, adminText);
+  await notifyAdmins(d, adminText, openInBotKeyboard(d, "🔎 Відкрити бронь", `bk_${id}`));
 
-  const outcome = await verifyClientBooking(d, id, rows.length);
+  const outcome = await verifyWrittenBooking(d, id, rows.length);
   if (outcome.kind === "missing") {
     await audit(d.db, { user_id: user.id, user_name: user.displayName, action: "client_verify_error", card_id: id, details: outcome.reason });
-    await notifyAdmins(d, `❗ Бронь клієнта <code>${esc(id)}</code> не підтвердилась у таблиці: ${esc(outcome.reason)}\n${adminText}`);
+    await notifyAdmins(
+      d,
+      `❗ Бронь клієнта <code>${esc(id)}</code> не підтвердилась у таблиці: ${esc(outcome.reason)}\n${adminText}`,
+      openInBotKeyboard(d, "🔎 Відкрити бронь", `bk_${id}`),
+    );
     await show(`⚠️ <b>Таблиця не підтвердила вашу бронь.</b>\n\n${details}\n\nАдміністратора вже повідомлено — з вами зв'яжуться.`, doneKeyboard());
     return;
   }
   if (outcome.kind === "ok" && !outcome.statuses.every(isOkStatus)) {
     const k = outcome.statuses.join(" | ");
     await audit(d.db, { action: "client_verify_mismatch", card_id: id, details: { k } });
-    await notifyAdmins(d, `⚠ Для броні клієнта <code>${esc(id)}</code> таблиця показує «${esc(k)}» — перевірте.\n${adminText}`);
+    await notifyAdmins(
+      d,
+      `⚠ Для броні клієнта <code>${esc(id)}</code> таблиця показує «${esc(k)}» — перевірте.\n${adminText}`,
+      openInBotKeyboard(d, "🔎 Відкрити бронь", `bk_${id}`),
+    );
   }
   const title = outcome.kind === "ok" ? "✅ <b>Бронь підтверджено!</b>" : "✅ <b>Бронь записано!</b>";
   await show(`${title}\n\n${details}\n\nЧекаємо на вас у клубі! Нагадаємо за 30 хв до початку.`, doneKeyboard());
@@ -745,7 +763,7 @@ export async function onClientStart(d: Deps, user: ClientUser, chatType: string 
   }
   await d.api.sendMessage(user.id, clientWelcomeText(), {
     parse_mode: "HTML",
-    reply_markup: clientMainMenuKeyboard(),
+    reply_markup: clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)),
     link_preview_options: { is_disabled: true },
   });
 }
@@ -837,7 +855,7 @@ async function handleClientCallback(
       await cleanupPhonePrompt(d, q.chat_id, JSON.parse(existing.data) as ClientWizardData);
       await clearClientSession(d.db, user.id);
     }
-    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(), clientMainMenuKeyboard());
+    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(), clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)));
     return;
   }
 
@@ -941,7 +959,7 @@ async function handleClientCallback(
       await cleanupPhonePrompt(d, q.chat_id, JSON.parse(session.data) as ClientWizardData);
       await clearClientSession(d.db, user.id);
     }
-    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(), clientMainMenuKeyboard());
+    await editWizard(d, q.chat_id, q.message_id, clientWelcomeText(), clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)));
     return;
   }
 
@@ -1243,7 +1261,7 @@ export async function onClientText(
   const session = await getClientSession(d.db, user.id);
   if (!session || !session.message_id || !["name_input", "phone_input"].includes(session.step)) {
     await d.api.sendMessage(msg.chat_id, "Користуйтесь кнопками меню нижче 👇", {
-      reply_markup: clientMainMenuKeyboard(),
+      reply_markup: clientMainMenuKeyboard(await isAdminAsync(d.db, user.id, d.env)),
     });
     return;
   }

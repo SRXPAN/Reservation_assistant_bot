@@ -1,7 +1,21 @@
 // Доступ до таблиць D1: прив'язка гілки, картки, ForceReply-запити, журнал.
 
-import { isAdmin, type Env } from "./config";
+import { isAdminAsync } from "./admins";
+import type { Env } from "./config";
 import type { Draft } from "./parse";
+
+/** Довільне значення в kv (JSON). */
+export async function kvGet<T>(db: D1Database, key: string): Promise<T | null> {
+  const row = await db.prepare("SELECT value FROM kv WHERE key = ?1").bind(key).first<{ value: string }>();
+  return row ? (JSON.parse(row.value) as T) : null;
+}
+
+export async function kvSet(db: D1Database, key: string, value: unknown): Promise<void> {
+  await db
+    .prepare("INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+    .bind(key, JSON.stringify(value))
+    .run();
+}
 
 export interface Binding {
   chat_id: number;
@@ -184,7 +198,7 @@ export async function getAuthorizedClientBooking(
   env: Env,
 ): Promise<ClientBookingRow | null> {
   if (!bookingId || !Number.isSafeInteger(userId) || userId <= 0) return null;
-  if (isAdmin(userId, env)) return getActiveClientBookingById(db, bookingId);
+  if (await isAdminAsync(db, userId, env)) return getActiveClientBookingById(db, bookingId);
   return getClientBookingForUser(db, bookingId, userId);
 }
 
@@ -270,4 +284,25 @@ export async function transitionClientSession(db: D1Database, userId: number, fr
 
 export async function clearClientSession(db: D1Database, userId: number): Promise<void> {
   await db.prepare("DELETE FROM client_sessions WHERE user_id = ?1").bind(userId).run();
+}
+
+/* ───────────── покрокові дії адміна (майстри адмін-панелі) ───────────── */
+
+export async function getAdminDraft<T>(db: D1Database, userId: number): Promise<{ message_id: number | null; data: T } | null> {
+  const row = await db.prepare("SELECT message_id, data FROM admin_drafts WHERE user_id = ?1").bind(userId).first<{ message_id: number | null; data: string }>();
+  return row ? { message_id: row.message_id, data: JSON.parse(row.data) as T } : null;
+}
+
+export async function saveAdminDraft(db: D1Database, userId: number, messageId: number | null, data: unknown): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO admin_drafts (user_id, message_id, data, updated_at) VALUES (?1, ?2, ?3, datetime('now'))
+       ON CONFLICT (user_id) DO UPDATE SET message_id = excluded.message_id, data = excluded.data, updated_at = datetime('now')`,
+    )
+    .bind(userId, messageId, JSON.stringify(data))
+    .run();
+}
+
+export async function clearAdminDraft(db: D1Database, userId: number): Promise<void> {
+  await db.prepare("DELETE FROM admin_drafts WHERE user_id = ?1").bind(userId).run();
 }

@@ -1,14 +1,28 @@
 // Підключення логіки до grammY. Модель приватності:
 // - публічна гілка «Reservation» — лише закріплене повідомлення з кнопкою переходу в ЛС; бот там нічого не читає;
-// - клієнти бронюють у ЛС (client_flow.ts), адміни працюють у ЛС через /admin (flow.ts);
+// - клієнти бронюють у ЛС (client_flow.ts), адміни працюють у ЛС в адмін-панелі (admin_panel.ts);
 // - персональні дані (нові броні, нагадування, зведення) — лише в закритий адмін-чат (ADMIN_CHAT_ID).
+// Права адміна — лише isAdminAsync (власник + ADMIN_IDS + додані кнопками), на кожну дію.
 
 import { Bot, type Context } from "grammy";
 import type { Message, UserFromGetMe } from "grammy/types";
-import { menuKeyboard } from "./card";
+import { isAdminAsync, isOwnerId } from "./admins";
+import {
+  CANCEL_PICK_TEXT,
+  onAdminCallback,
+  onAdminPicked,
+  onAdminReply,
+  onInviteAccept,
+  onInviteStart,
+  sendAdminHome,
+  sendBookingCard,
+  sendDayList,
+  showAdminChatPanel,
+  type PanelUser,
+} from "./admin_panel";
 import { onClientCallback, onClientContact, onClientStart, onClientText, type ClientUser } from "./client_flow";
-import { getBotUsername, getConfig, isAdmin, sheetUrl, type Env } from "./config";
-import { auditText, onCallback, onMenu, onPromptReply, type Deps, type Who } from "./flow";
+import { getBotUsername, getConfig, type Env } from "./config";
+import { auditText, type Deps } from "./flow";
 import { safeError } from "./log";
 import { onAttendance } from "./reminders";
 import { audit, getAdminChannel, getBinding, setBinding, type Binding } from "./store";
@@ -23,20 +37,17 @@ export interface BotOptions {
 /** Службовий акаунт, від імені якого Telegram показує повідомлення анонімних адміністраторів. */
 const ANONYMOUS_ADMIN = 1087968824;
 
-const who = (ctx: Context): Who => {
+const displayName = (u: { first_name: string; last_name?: string; username?: string; id: number }) =>
+  [u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || String(u.id);
+
+const panelUser = (ctx: Context): PanelUser => {
   const u = ctx.from!;
-  return { id: u.id, name: [u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || String(u.id) };
+  return { id: u.id, name: displayName(u), username: u.username };
 };
 
 const clientUser = (ctx: Context): ClientUser => {
   const u = ctx.from!;
-  return {
-    id: u.id,
-    first_name: u.first_name,
-    last_name: u.last_name,
-    username: u.username,
-    displayName: [u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || String(u.id),
-  };
+  return { id: u.id, first_name: u.first_name, last_name: u.last_name, username: u.username, displayName: displayName(u) };
 };
 
 /** Гілка повідомлення: для тем — message_thread_id, для «General» і звичайних груп — null. */
@@ -53,16 +64,13 @@ export const MENU_TEXT = [
   "🔒 Ваші дані бачите тільки ви та адміністрація клубу.",
 ].join("\n");
 
-/** Меню адміністратора (лише в особистих повідомленнях). */
-export const ADMIN_MENU_TEXT = "🛠 <b>Адмін-меню</b>\nПерегляд броней, пошук і бронь кнопками. Усі броні також видно в таблиці.";
-
 /** Кнопка переходу в ЛС бота для закріпленого повідомлення. */
 export const entryKeyboard = (username: string | null) => ({
   inline_keyboard: username ? [[{ text: "📅 Забронювати ПК", url: `https://t.me/${username}?start=book` }]] : [],
 });
 
-const ADMIN_CHAT_BIND_REFUSAL =
-  "⛔ Ця група — закритий адмін-чат (ADMIN_CHAT_ID). Публічну гілку «Reservation» тут прив'язати не можна: учасники групи бачили б адмінські повідомлення з персональними даними.";
+/** Кнопки старого адмін-меню і старих карток (до адмін-панелі). */
+const LEGACY_BUTTON = /^(m:|nd:|p:|[sefwkcdbuRXD]\|)/;
 
 export function createBot(env: Env, opts: BotOptions): Bot {
   const botInfo = env.BOT_INFO ? (JSON.parse(env.BOT_INFO) as UserFromGetMe) : undefined;
@@ -77,7 +85,7 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     now: opts.now,
   };
   const isOwner = (ctx: Context) => ctx.from?.id === config.ownerId;
-  const adminMenuMarkup = menuKeyboard(sheetUrl(env.SHEET_ID));
+  const isAdmin = (userId: number | undefined) => isAdminAsync(env.DB, userId, env);
   const entryMarkup = () => entryKeyboard(getBotUsername(env, bot.botInfo.username));
 
   /** Чи це закритий адмін-чат (ADMIN_CHAT_ID / ADMIN_THREAD_ID). */
@@ -96,10 +104,7 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     const reply_markup = username
       ? { inline_keyboard: [[{ text: "💬 Перейти в особисті повідомлення", url: `https://t.me/${username}?start=book` }]] }
       : undefined;
-    await ctx.reply(text, {
-      message_thread_id: thread ?? undefined,
-      reply_markup,
-    });
+    await ctx.reply(text, { message_thread_id: thread ?? undefined, reply_markup });
   }
 
   function mentionsBot(text: string, ctx: Context): boolean {
@@ -132,11 +137,19 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     await setBinding(env.DB, { ...binding, menu_message_id: menu.message_id });
   }
 
-  // /start: у ЛС — клієнтське меню; у групі — прив'язка публічної гілки (лише власник) або редирект у DM.
+  // /start у ЛС: клієнтське меню або (з параметром посилання) адмін-панель, картка броні, запрошення в адміни.
+  // У групі: власник — прив'язка публічної гілки, а в адмін-чаті — закріплена панель адміністратора; інші — редирект у ЛС.
   bot.command("start", async (ctx) => {
     const chat = ctx.chat;
     if (chat.type === "private") {
       if (ctx.from?.is_bot) return;
+      const payload = typeof ctx.match === "string" ? ctx.match.trim() : "";
+      if (payload.startsWith("adm_")) return onInviteStart(deps, panelUser(ctx), payload.slice(4));
+      if (/^(admin|bk_|day_)/.test(payload) && (await isAdmin(ctx.from?.id))) {
+        if (payload.startsWith("bk_")) return sendBookingCard(deps, panelUser(ctx), payload.slice(3));
+        if (payload.startsWith("day_") && Number.isInteger(Number(payload.slice(4)))) return sendDayList(deps, panelUser(ctx), Number(payload.slice(4)));
+        return sendAdminHome(deps, panelUser(ctx));
+      }
       await onClientStart(deps, clientUser(ctx), chat.type);
       return;
     }
@@ -155,7 +168,7 @@ export function createBot(env: Env, opts: BotOptions): Bot {
       return;
     }
     if (isAdminChat(chat.id)) {
-      await ctx.reply(ADMIN_CHAT_BIND_REFUSAL, { message_thread_id: thread ?? undefined });
+      await showAdminChatPanel(deps, chat.id, thread, ctx.me.username);
       return;
     }
     if (inBinding(binding, chat.id, thread)) {
@@ -173,31 +186,24 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     );
   });
 
-  // /admin: адмін-меню лише в особистих повідомленнях (лише для isAdmin). У групах — тільки редирект у ЛС.
+  // /admin: адмін-панель лише в ЛС (лише для адмінів). У групах — тільки редирект у ЛС.
   bot.command("admin", async (ctx) => {
-    const thread = threadOf(ctx.msg);
     if (ctx.chat.type !== "private") {
-      await replyDmRedirect(ctx, thread);
+      await replyDmRedirect(ctx, threadOf(ctx.msg));
       return;
     }
-    if (!isAdmin(ctx.from?.id, env)) {
+    if (!(await isAdmin(ctx.from?.id))) {
       await ctx.reply("⛔ Команда доступна лише адміністраторам.");
       return;
     }
-    await ctx.reply(ADMIN_MENU_TEXT, {
-      parse_mode: "HTML",
-      reply_markup: adminMenuMarkup,
-      link_preview_options: { is_disabled: true },
-    });
+    await sendAdminHome(deps, panelUser(ctx));
   });
 
   // /log: останні дії (лише адміністратор; в особистих або в закритому адмін-чаті).
   bot.command("log", async (ctx) => {
     const thread = threadOf(ctx.msg);
-    if (!isAdmin(ctx.from?.id, env)) {
-      if (ctx.chat.type === "private") {
-        await ctx.reply("⛔ Команда доступна лише адміністраторам.");
-      }
+    if (!(await isAdmin(ctx.from?.id))) {
+      if (ctx.chat.type === "private") await ctx.reply("⛔ Команда доступна лише адміністраторам.");
       return;
     }
     if (ctx.chat.type !== "private" && !inAdminChannel(ctx.chat.id, thread)) return;
@@ -226,11 +232,11 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     await ctx.answerCallbackQuery({ text: "Гілку прив'язано" });
     await ctx.api.editMessageText(msg.chat.id, msg.message_id, "✅ Гілку прив'язано. Тут — лише кнопка переходу в особисті повідомлення бота.").catch(() => {});
     await showMenu(msg.chat.id, thread, binding);
-    await audit(env.DB, { user_id: ctx.from.id, user_name: who(ctx).name, action: "bind", details: binding });
+    await audit(env.DB, { user_id: ctx.from.id, user_name: displayName(ctx.from), action: "bind", details: binding });
   });
 
-  // Кнопки: c:* — клієнтський режим (лише ЛС); адмінські (m:*, картки) — лише isAdmin у ЛС;
-  // у групах дозволено тільки a:* («Прийшов / Не прийшов») і тільки в закритому адмін-чаті.
+  // Кнопки: c:* — клієнт (ЛС); inv:* — запрошення в адміни (ЛС, будь-хто з посиланням);
+  // ap:/aw:/ape:/ad:* — адмін-панель (ЛС, лише адмін); a:* — «Прийшов / Не прийшов» (лише адмін, у ЛС або закритому адмін-чаті).
   bot.on("callback_query:data", async (ctx) => {
     const msg = ctx.callbackQuery.message;
     const data = ctx.callbackQuery.data;
@@ -240,39 +246,41 @@ export function createBot(env: Env, opts: BotOptions): Bot {
       answered = true;
       await ctx.answerCallbackQuery({ text: r.toast, show_alert: r.alert }).catch(() => {});
     };
-
-    if (!msg) {
-      await answer({});
-      return;
-    }
-
-    if (data.startsWith("c:")) {
-      if (msg.chat.type !== "private") {
-        await answer({ toast: "Доступно лише в особистих повідомленнях." });
-        return;
-      }
-      await onClientCallback(deps, { data, chat_id: msg.chat.id, message_id: msg.message_id, chat_type: msg.chat.type }, clientUser(ctx), answer);
+    const finish = async () => {
       if (!answered) await ctx.answerCallbackQuery().catch(() => {});
-      return;
+    };
+
+    if (!msg) return answer({});
+    const q = { data, chat_id: msg.chat.id, message_id: msg.message_id };
+
+    if (data.startsWith("c:") || data.startsWith("inv:")) {
+      if (msg.chat.type !== "private") return answer({ toast: "Доступно лише в особистих повідомленнях." });
+      if (data.startsWith("inv:")) await onInviteAccept(deps, q, panelUser(ctx), data.slice(4), answer);
+      else await onClientCallback(deps, { ...q, chat_type: msg.chat.type }, clientUser(ctx), answer);
+      return finish();
     }
 
     const thread = threadOf(msg as Message);
     if (msg.chat.type !== "private" && !(data.startsWith("a:") && inAdminChannel(msg.chat.id, thread))) {
-      await answer({ toast: "Недоступно в цьому чаті." });
-      return;
+      return answer({ toast: "Недоступно в цьому чаті." });
     }
+    if (!(await isAdmin(ctx.from?.id))) return answer({ toast: "Немає доступу." });
 
-    if (!isAdmin(ctx.from?.id, env)) {
-      await answer({ toast: "Немає доступу." });
-      return;
-    }
-
-    if (data.startsWith("m:")) await onMenu(deps, data.slice(2), { chat_id: msg.chat.id, thread_id: thread }, who(ctx), answer);
-    else if (data.startsWith("a:")) {
+    if (data.startsWith("a:")) {
       const [act, id] = data.slice(2).split("|");
-      await onAttendance(deps, { came: act === "y", reminderId: Number(id), chat_id: msg.chat.id, message_id: msg.message_id }, who(ctx), answer);
-    } else await onCallback(deps, { data, chat_id: msg.chat.id, message_id: msg.message_id }, who(ctx), answer);
-    if (!answered) await ctx.answerCallbackQuery().catch(() => {});
+      await onAttendance(deps, { came: act === "y", reminderId: Number(id), chat_id: msg.chat.id, message_id: msg.message_id }, { id: ctx.from.id, name: displayName(ctx.from) }, answer);
+    } else if (/^(ap|aw|ape|ad):/.test(data)) {
+      await onAdminCallback(deps, q, panelUser(ctx), answer);
+    } else if (LEGACY_BUTTON.test(data)) {
+      await answer({ toast: "Ця кнопка застаріла. Відкрийте 🛠 Адмін-панель: /admin", alert: true });
+    }
+    return finish();
+  });
+
+  // Власник обрав людину кнопкою «👤 Обрати людину» (додати адміна з контактів).
+  bot.on("message:users_shared", async (ctx) => {
+    if (ctx.chat.type !== "private" || !isOwnerId(ctx.from?.id, env)) return;
+    await onAdminPicked(deps, panelUser(ctx), ctx.msg.users_shared);
   });
 
   // Контакт (номер телефону) дозволено виключно у ЛС клієнта.
@@ -285,7 +293,7 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     );
   });
 
-  // Текст: у ЛС — відповіді адміна на запити бота («Пошук», «Бронь кнопками», «Змінити»), інакше клієнтський майстер.
+  // Текст у ЛС: відповідь адміна на запит бота (пошук, ім'я/контакт) або клієнтський майстер.
   // У групах бот нічого не читає і не розбирає: лише відсилає в ЛС, якщо його покликали.
   bot.on("message:text", async (ctx) => {
     if (ctx.from.is_bot) return;
@@ -293,13 +301,13 @@ export function createBot(env: Env, opts: BotOptions): Bot {
 
     if (ctx.chat.type === "private") {
       if (text.startsWith("/")) return;
+      if (text === CANCEL_PICK_TEXT) {
+        await ctx.reply("Добре, нікого не додаю.", { reply_markup: { remove_keyboard: true } });
+        return;
+      }
       const reply = ctx.msg.reply_to_message;
-      if (reply && reply.from?.id === ctx.me.id && isAdmin(ctx.from.id, env)) {
-        const handled = await onPromptReply(
-          deps,
-          { chat_id: ctx.chat.id, thread_id: null, message_id: ctx.msg.message_id, reply_to: reply.message_id, text },
-          who(ctx),
-        );
+      if (reply && reply.from?.id === ctx.me.id && (await isAdmin(ctx.from.id))) {
+        const handled = await onAdminReply(deps, { chat_id: ctx.chat.id, message_id: ctx.msg.message_id, reply_to: reply.message_id, text }, panelUser(ctx));
         if (handled) return;
       }
       await onClientText(deps, { chat_id: ctx.chat.id, message_id: ctx.msg.message_id, text, chat_type: ctx.chat.type }, clientUser(ctx));

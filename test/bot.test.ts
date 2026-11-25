@@ -1,5 +1,5 @@
-// Повний шлях через grammY: публічна гілка (лише кнопка в ЛС) → адмін у ЛС (меню, «Бронь кнопками», картки)
-// → рядок у (фейковій) таблиці → нагадування і зведення в закритий адмін-чат.
+// Повний шлях через grammY: публічна гілка (лише кнопка в ЛС), закритий адмін-чат (панель, нагадування, зведення, /log).
+// Адмін-панель у ЛС — у test/admin.test.ts, клієнт — у test/client.test.ts.
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Api } from "grammy";
 import type { Update } from "grammy/types";
@@ -7,9 +7,8 @@ import { parseBookingRows } from "../src/bookings";
 import { createBot } from "../src/bot";
 import type { Env } from "../src/config";
 import { resetTokenMemory } from "../src/google";
-import { runCron, runPendingVerifications } from "../src/index";
-import { BOOKINGS, SETTINGS, loadSettings } from "../src/sheet";
-import { getCard } from "../src/store";
+import { runCron } from "../src/index";
+import { BOOKINGS, SETTINGS } from "../src/sheet";
 import { dateToSerial } from "../src/time";
 import { FakeGoogle, makeServiceAccountKey } from "./fakeSheets";
 import { CLUB_HOURS_ROWS, PC_LIST, fakeD1, sheetRow } from "./helpers";
@@ -169,23 +168,9 @@ async function bind() {
   calls = [];
 }
 
-/** «➕ Бронь кнопками» в ЛС адміна: дата кнопкою → ПК → час → ім'я → контакт. Повертає { id, cardMsg }. */
-async function newCard(pcs: string, time: string, name: string, contact = "-", date = FRI) {
-  await dmClick("m:new", 1);
-  const cardMsg = msgId;
-  const id = (buttons(last("sendMessage"))[0] as string).split("|")[1]!;
-  await dmClick(`nd:${date}|${id}`, cardMsg);
-  for (const answer of [pcs, time, name, contact]) await dm(answer, { replyTo: msgId });
-  return { id, cardMsg };
-}
-
-/** Записати бронь через картку в ЛС. */
-async function savedCard(pcs: string, time: string, name: string, contact = "-") {
-  const b = await newCard(pcs, time, name, contact);
-  await dmClick(`s|${b.id}`, b.cardMsg);
-  expect(cardText()).toContain("✅ Записано");
-  return b;
-}
+/** Бронь бота (з ID у колонці U) у пт 21:00–23:00 на ПК 5 — рядок 11. */
+const OLEG = "R-oleg-000001";
+const addOleg = () => google.setRow(BOOKINGS, 11, sheetRow({ date: FRI, b: 5, from: "21:00", to: "23:00", name: "Олег", contact: "tg", id: OLEG }));
 
 const sheetRows = (to = 20) => parseBookingRows(google.read(`'${BOOKINGS}'!A10:U${to}`));
 
@@ -292,327 +277,29 @@ describe("публічна гілка: лише кнопка переходу в
     expect(google.calls.some((c) => c.url.includes("batchUpdate"))).toBe(false);
   });
 
-  it("в адмін-чаті публічну гілку прив'язати не можна", async () => {
+  it("/start власника в адмін-чаті — закріплена «Панель адміністратора» з кнопками-посиланнями, без персональних даних; публічну гілку там прив'язати не можна", async () => {
     await send("/start", { from: OWNER, chat: adminChat, thread: null });
-    expect(last("sendMessage").payload.text).toContain("закритий адмін-чат");
-    expect(buttons(last("sendMessage"))).toEqual([]);
+    const panel = last("sendMessage");
+    expect(panel.payload.chat_id).toBe(ADMIN_CHAT);
+    expect(panel.payload.text).toContain("Панель адміністратора");
+    expect(panel.payload.text).not.toContain("Андрій");
+    expect(buttons(panel)).toEqual(["https://t.me/res_bot?start=admin", SHEET_URL]);
+    expect(last("pinChatMessage").payload).toMatchObject({ chat_id: ADMIN_CHAT, message_id: panel.payload._message_id });
+    // Повторний /start оновлює ту саму панель.
+    calls = [];
+    await send("/start", { from: OWNER, chat: adminChat, thread: null });
+    expect(last("editMessageText").payload).toMatchObject({ chat_id: ADMIN_CHAT, message_id: panel.payload._message_id });
+    expect(calls.some((c) => c.method === "sendMessage")).toBe(false);
+    // Не-власник в адмін-чаті — лише редирект у ЛС.
+    calls = [];
+    await send("/start", { from: ADMIN, chat: adminChat, thread: null });
+    expect(last("sendMessage").payload.text).toContain("лише в особистих повідомленнях");
     // Навіть підроблене натискання «Так».
     await click("bind|0", 1, { from: OWNER, chat: adminChat, thread: null });
     expect(toasts().at(-1)).toBe("Тут гілку прив'язати не можна");
     calls = [];
     await send("/start", { from: OWNER });
     expect(last("sendMessage").payload.text).toContain("Прив'язати цю гілку"); // прив'язки так і не з'явилось
-  });
-});
-
-describe("адмін у ЛС: меню і картки броні", () => {
-  beforeEach(bind);
-
-  it("/admin у ЛС — адмін-меню з 6 кнопками; не-адміну — відмова без даних", async () => {
-    await dm("/admin");
-    const menu = last("sendMessage");
-    expect(menu.payload.chat_id).toBe(ADMIN);
-    expect(menu.payload.text).toContain("Адмін-меню");
-    expect(buttons(menu)).toEqual(["m:today", "m:tomorrow", "m:free", "m:search", "m:new", SHEET_URL]);
-
-    for (const cmd of ["/admin", "/log"]) {
-      calls = [];
-      await dm(cmd, { from: NON_ADMIN });
-      expect(last("sendMessage").payload.text).toContain("лише адміністраторам");
-    }
-  });
-
-  it("📅 Сьогодні / Завтра і 🟢 Вільні зараз — у ЛС адміна", async () => {
-    await dmClick("m:today", 1);
-    expect(last("sendMessage").payload.chat_id).toBe(ADMIN);
-    expect(last("sendMessage").payload.text).toContain("Сьогодні · чт 19.11</b> (12:00–06:00) — 0 бронювань");
-    await dmClick("m:tomorrow", 1);
-    expect(last("sendMessage").payload.text).toContain("18:00–20:00 · ПК 14 · Андрій · +48 501 234 567");
-    await dmClick("m:free", 1);
-    expect(last("sendMessage").payload.text).toContain("🟢 <b>Вільні зараз</b> · чт 19.11 16:00");
-    expect(last("sendMessage").payload.text).toContain("• ПК 1–29 — до закриття (06:00)");
-    expect(calls.some((c) => c.payload.chat_id === CHAT)).toBe(false);
-  });
-
-  it("🔎 Пошук: запит → reply у ЛС → результат; запит і відповідь прибрано", async () => {
-    await dmClick("m:search", 1);
-    const prompt = last("sendMessage");
-    expect(prompt.payload).toMatchObject({ chat_id: ADMIN, reply_markup: { force_reply: true, selective: true } });
-    const promptId = msgId;
-    await dm("андр", { replyTo: promptId });
-    expect(last("sendMessage").payload.chat_id).toBe(ADMIN);
-    expect(last("sendMessage").payload.text).toContain("🔎 <b>Пошук «андр»</b>");
-    expect(last("sendMessage").payload.text).toContain("пт 20.11 18:00–20:00 · ПК 14 · Андрій");
-    expect(calls.filter((c) => c.method === "deleteMessage").map((c) => c.payload.message_id)).toEqual([promptId, promptId + 1]);
-  });
-
-  it("текст адміна в ЛС без reply — клієнтське меню, а не адмінська картка; reply не-адміна на запит — теж", async () => {
-    await dm("пт пк 5 з 19 до 21 Олег tg");
-    expect(last("sendMessage").payload.text).toContain("Користуйтесь кнопками меню");
-    expect(calls.some((c) => String(c.payload.text).includes("Нова бронь"))).toBe(false);
-
-    await dmClick("m:search", 1);
-    const promptId = msgId;
-    calls = [];
-    await dm("андр", { from: NON_ADMIN, replyTo: promptId });
-    expect(last("sendMessage").payload.text).toContain("Користуйтесь кнопками меню");
-    expect(calls.some((c) => String(c.payload.text).includes("Андрій"))).toBe(false);
-  });
-
-  it("➕ Бронь кнопками → картка → ✅ → рядок у таблиці → статус K; повторне ✅ не пише вдруге", async () => {
-    await dmClick("m:new", 1);
-    const card = last("sendMessage");
-    expect(card.payload.chat_id).toBe(ADMIN);
-    expect(buttons(card).slice(0, 2).map((b: string) => b.split("|")[0])).toEqual([`nd:${THU}`, `nd:${FRI}`]);
-    expect(card.payload.reply_markup.inline_keyboard[0].map((b: any) => b.text)).toEqual(["Сьогодні", "Завтра", "Сб 21.11"]);
-    calls = [];
-
-    const { id, cardMsg } = await newCard("5", "19-21", "Олег", "+48 600 111 222");
-    expect(calls.filter((c) => c.method === "sendMessage").every((c) => c.payload.chat_id === ADMIN)).toBe(true);
-    const text = cardText();
-    expect(text).toContain("📅 Пт 20.11.2026");
-    expect(text).toContain("💻 ПК 5 · Regular");
-    expect(text).toContain("🕒 19:00 – 21:00 · 2 год");
-    expect(text).toContain("👤 Олег · +48 600 111 222");
-    expect(text).toContain("✅ Вільно");
-    expect(buttons(last("editMessageText"))).toEqual([`s|${id}`, `e|${id}`, `c|${id}`]);
-
-    await dmClick(`s|${id}`, cardMsg);
-    expect(sheetRows().find((r) => r.botId === id)).toMatchObject({ row: 11, date: FRI, pcB: 5, pcC: null, from: 1140, to: 1260, name: "Олег", contact: "+48 600 111 222" });
-    expect(cardText()).toContain("✅ Записано · рядок 11 · статус таблиці: ✓ OK · записав Сеня");
-    expect(buttons(last("editMessageText"))).toEqual([`e|${id}`, `d|${id}`, SHEET_URL]);
-    expect((await getCard(env.DB, id))!.verify_pending).toBe(0);
-
-    await dmClick(`s|${id}`, cardMsg);
-    expect(toasts().at(-1)).toBe("Картку вже оброблено");
-    expect(sheetRows().filter((r) => r.botId === id)).toHaveLength(1);
-  });
-
-  it("нічна бронь до 02:00 і група ПК 12–17 — один рядок B=12, C=17", async () => {
-    const { id, cardMsg } = await newCard("12-17", "22-2", "Дмитро", "tg");
-    expect(cardText()).toContain("💻 ПК 12–17 (6 ПК) · Regular");
-    expect(cardText()).toContain("🕒 22:00 – 02:00 (до сб) · 4 год");
-    expect(cardText()).toContain("✅ Вільно");
-    await dmClick(`s|${id}`, cardMsg);
-    expect(sheetRows().find((r) => r.botId === id)).toMatchObject({ pcB: 12, pcC: 17 });
-  });
-
-  it("несуміжні ПК — кілька рядків з одним ID; 🗑 очищає всі", async () => {
-    const { id, cardMsg } = await newCard("1, 3, 20", "15-17", "Ян", "tg");
-    expect(cardText()).toContain("💻 ПК 1, 3, 20 (3 ПК)");
-    await dmClick(`s|${id}`, cardMsg);
-    expect(sheetRows().filter((r) => r.botId === id).map((r) => r.pcB)).toEqual([1, 3, 20]);
-    expect(cardText()).toContain("рядок 11, 12, 13");
-
-    await dmClick(`d|${id}`, cardMsg);
-    expect(buttons(last("editMessageReplyMarkup"))).toEqual([`D|${id}`, `b|${id}`]);
-    await dmClick(`D|${id}`, cardMsg);
-    expect(sheetRows().filter((r) => r.botId === id)).toEqual([]);
-    expect(cardText()).toContain("🗑 Скасовано · Сеня, 19.11 16:00");
-    expect(google.get(BOOKINGS, 10, 5)).toBe("Андрій"); // чужий рядок не чіпали
-  });
-
-  it("впритул (20–22 після 18–20 на тому ж ПК) — не накладка", async () => {
-    await newCard("14", "20-22", "Ліна", "tg");
-    expect(cardText()).toContain("✅ Вільно");
-  });
-
-  it("накладка: з ким і які ПК; лише «попри накладку» з підтвердженням", async () => {
-    const { id, cardMsg } = await newCard("13-15", "19-21", "Олег", "tg");
-    expect(cardText()).toContain("ПК 14 зайнятий: Андрій 18:00–20:00");
-    expect(buttons(last("editMessageText"))).toEqual([`w|${id}`, `e|${id}`, `c|${id}`]);
-
-    await dmClick(`s|${id}`, cardMsg); // прямого «Записати» немає — навіть підроблене натискання перевіряється
-    expect(google.calls.some((c) => c.url.includes("batchUpdate"))).toBe(false);
-    expect(cardText()).toContain("Таблиця змінилась — перевірте ще раз");
-
-    await dmClick(`w|${id}`, cardMsg);
-    expect(buttons(last("editMessageReplyMarkup"))).toEqual([`f|${id}`, `b|${id}`]);
-    await dmClick(`f|${id}`, cardMsg);
-    expect(sheetRows().find((r) => r.botId === id)).toMatchObject({ pcB: 13, pcC: 15 });
-  });
-
-  it("поза годинами і в минулому — попередження", async () => {
-    await newCard("3", "10-12", "Іра", "tg");
-    expect(cardText()).toContain("⏰ Поза годинами роботи (пт 12:00–06:00)");
-    await newCard("2", "12-13", "Ліна", "tg", THU);
-    expect(cardText()).toContain("🕓 Цей час уже минув");
-  });
-
-  it("«Інша дата» і помилка в кроці — перепитує", async () => {
-    await dmClick("m:new", 1);
-    const cardMsg = msgId;
-    const id = buttons(last("sendMessage"))[0].split("|")[1];
-    await dmClick(`nd:x|${id}`, cardMsg);
-    await dm("25.11", { replyTo: msgId });
-    expect(last("editMessageText").payload.text).toContain("📅 Ср 25.11.2026");
-    await dm("сорок", { replyTo: msgId });
-    expect(last("sendMessage").payload.text).toContain("не зрозумів ПК");
-  });
-
-  it("✏️ Змінити записану бронь: інший ПК → той самий рядок, той самий ID", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    await dmClick(`e|${id}`, cardMsg);
-    expect(cardText()).toContain("✏️ <b>Зміна броні</b>");
-    await dmClick(`p:pcs|${id}`, cardMsg);
-    await dm("6-7", { replyTo: msgId });
-    expect(cardText()).toContain("💻 ПК 6–7 (2 ПК)");
-    expect(buttons(last("editMessageText"))).toEqual([`s|${id}`, `e|${id}`, `u|${id}`]);
-    await dmClick(`s|${id}`, cardMsg);
-    expect(sheetRows().filter((r) => r.botId === id)).toMatchObject([{ row: 11, pcB: 6, pcC: 7 }]);
-    expect(cardText()).toContain("📌 <b>Бронь</b>");
-  });
-
-  it("❌ Відміна чернетки — без запису", async () => {
-    const { id, cardMsg } = await newCard("5", "19-21", "Олег", "tg");
-    await dmClick(`c|${id}`, cardMsg);
-    expect(cardText()).toContain("❌ <b>Відмінено</b>");
-    expect(last("editMessageText").payload.reply_markup.inline_keyboard).toEqual([]);
-    expect(google.calls.some((c) => c.url.includes("batchUpdate"))).toBe(false);
-  });
-
-  it("статус таблиці розходиться з ботом — показуємо обидва", async () => {
-    google.statusFor = () => "⚠ НАКЛАДКА: ПК вже зайнятий";
-    const { id, cardMsg } = await newCard("5", "19-21", "Олег", "tg");
-    await dmClick(`s|${id}`, cardMsg);
-    expect(cardText()).toContain("статус таблиці: ⚠ НАКЛАДКА: ПК вже зайнятий");
-    expect(cardText()).toContain("❗ Перевірка бота (все гаразд) і таблиці розходяться");
-  });
-
-  it("не встигли перечитати K — дочитує Cron", async () => {
-    const { id, cardMsg } = await newCard("5", "19-21", "Олег", "tg");
-    deadline = Date.now() + 2_000; // бюджету на перечитування немає
-    await dmClick(`s|${id}`, cardMsg);
-    expect(cardText()).toContain("статус таблиці: ⏳ перевіряю…");
-    expect((await getCard(env.DB, id))!.verify_pending).toBe(1);
-
-    const api = new Api(env.BOT_TOKEN);
-    const telegram: string[] = [];
-    api.config.use(async (_prev, method) => {
-      telegram.push(method);
-      return { ok: true, result: true } as any;
-    });
-    expect(await runPendingVerifications(env, Date.now() + 30_000, { api, fetch: google.fetch })).toBe(1);
-    expect((await getCard(env.DB, id))!).toMatchObject({ k_status: "✓ OK", verify_pending: 0 });
-    expect(telegram).toEqual(["editMessageText"]);
-  });
-
-  /** Людина вручну видалила рядки броні в таблиці. */
-  function deleteRowsManually(id: string) {
-    for (const r of sheetRows(40).filter((x) => x.botId === id)) {
-      for (let c = 0; c <= 20; c++) google.set(BOOKINGS, r.row, c, "");
-    }
-  }
-
-  it("✏️ на записаній: рядок видалили вручну → кажемо про це; ➕ Записати заново — той самий ID", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    deleteRowsManually(id);
-    await dmClick(`e|${id}`, cardMsg);
-    expect(cardText()).toContain("❗ У таблиці цієї броні вже немає — схоже, рядок видалили вручну");
-    expect(buttons(last("editMessageText"))).toEqual([`R|${id}`, `X|${id}`]);
-
-    await dmClick(`R|${id}`, cardMsg);
-    expect(cardText()).toContain("📝 <b>Нова бронь</b>");
-    expect(cardText()).toContain("✅ Вільно");
-    await dmClick(`s|${id}`, cardMsg);
-    expect(sheetRows().filter((r) => r.botId === id)).toHaveLength(1);
-  });
-
-  it("✖️ Закрити картку, якщо броні в таблиці немає", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    deleteRowsManually(id);
-    await dmClick(`e|${id}`, cardMsg);
-    await dmClick(`X|${id}`, cardMsg);
-    expect(cardText()).toContain("Картку закрито: броні в таблиці немає");
-    expect(last("editMessageText").payload.reply_markup.inline_keyboard).toEqual([]);
-  });
-
-  it("💾 Зберегти зміни, а рядок тим часом видалили — не падаємо, кажемо", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    await dmClick(`e|${id}`, cardMsg);
-    await dmClick(`p:name|${id}`, cardMsg);
-    await dm("Олег Петренко", { replyTo: msgId });
-    deleteRowsManually(id);
-    await dmClick(`s|${id}`, cardMsg);
-    expect(cardText()).toContain("❗ У таблиці цієї броні вже немає");
-    expect(buttons(last("editMessageText"))).toEqual([`R|${id}`, `X|${id}`]);
-    expect(sheetRows().filter((r) => r.botId === id)).toEqual([]);
-  });
-
-  it("🗑, а рядок уже видалили вручну — картка закривається з поясненням", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    deleteRowsManually(id);
-    await dmClick(`d|${id}`, cardMsg);
-    await dmClick(`D|${id}`, cardMsg);
-    expect(cardText()).toContain("🗑 Скасовано · Сеня");
-    expect(cardText()).toContain("У таблиці цієї броні вже не було — рядок видалили вручну");
-  });
-
-  it("✏️ на записаній: бронь змінили в таблиці вручну і пересортували — беремо актуальні дані за ID", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    // Хтось вручну змінив «До» на 22:00 і пересортував: бронь переїхала з рядка 11 у рядок 25.
-    for (let c = 0; c <= 20; c++) {
-      const v = google.get(BOOKINGS, 11, c);
-      google.set(BOOKINGS, 11, c, "");
-      if (v !== undefined) google.set(BOOKINGS, 25, c, v);
-    }
-    google.set(BOOKINGS, 25, 4, 22 / 24);
-    await dmClick(`e|${id}`, cardMsg);
-    expect(cardText()).toContain("🕒 19:00 – 22:00 · 3 год");
-    expect(cardText()).toContain("У таблиці бронь змінили вручну");
-    await dmClick(`p:pcs|${id}`, cardMsg);
-    await dm("6", { replyTo: msgId });
-    await dmClick(`s|${id}`, cardMsg);
-    expect(sheetRows(30).filter((r) => r.botId === id)).toMatchObject([{ row: 25, pcB: 6, to: 22 * 60 }]);
-  });
-
-  it("не-адмін у ЛС не може викликати адмін-меню, картки чи відмітки", async () => {
-    const { id, cardMsg } = await newCard("5", "19-21", "Олег", "tg");
-    for (const data of ["m:today", "m:new", `s|${id}`, "a:y|1"]) {
-      calls = [];
-      await dmClick(data, data.startsWith("s|") ? cardMsg : 1, { from: NON_ADMIN });
-      expect(toasts()).toEqual(["Немає доступу."]);
-      expect(calls.some((c) => c.method === "sendMessage" || c.method === "editMessageText")).toBe(false);
-    }
-    expect(google.calls.some((c) => c.url.includes("batchUpdate"))).toBe(false);
-  });
-});
-
-describe("Google не відповідає — нічого не зависає", () => {
-  beforeEach(bind);
-
-  it("бронь кнопками: картка з помилкою і [🔄 Перевірити ще раз]; після відновлення — звичайна картка", async () => {
-    await loadSettings({ db: env.DB, sheetId: "SHEET", saKey: rawKey, fetch: google.fetch }); // налаштування в кеші
-    await dmClick("m:new", 1);
-    const cardMsg = msgId;
-    const id = (buttons(last("sendMessage"))[0] as string).split("|")[1]!;
-    await dmClick(`nd:${FRI}|${id}`, cardMsg);
-    for (const answer of ["5", "19-21", "Олег"]) await dm(answer, { replyTo: msgId });
-    google.failReads = true;
-    await dm("tg", { replyTo: msgId });
-    expect(cardText()).toContain("❗ Не вдалося прочитати таблицю (Google Sheets 503");
-    const [retry, cancel] = buttons(last("editMessageText")) as string[];
-    expect(retry).toBe(`k|${id}`);
-    expect(cancel).toBe(`c|${id}`);
-
-    google.failReads = false;
-    await dmClick(retry!, cardMsg);
-    expect(cardText()).toContain("✅ Вільно");
-    expect(cardText()).not.toContain("❗");
-  });
-
-  it("меню: зрозуміле повідомлення замість тиші", async () => {
-    google.failReads = true;
-    await dmClick("m:today", 1);
-    expect(last("sendMessage").payload.text).toContain("❗ Не вдалося прочитати таблицю");
-  });
-
-  it("✏️ на записаній картці: помилка в картці, кнопки на місці", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    google.failReads = true;
-    await dmClick(`e|${id}`, cardMsg);
-    expect(cardText()).toContain("❗ Не вдалося: Google Sheets 503");
-    expect(buttons(last("editMessageText"))[0]).toBe(`e|${id}`);
   });
 });
 
@@ -693,15 +380,15 @@ describe("закритий адмін-чат: нагадування і звед
     expect(google.get(BOOKINGS, 10, 7)).toBeUndefined();
   });
 
-  it("бронь бота: відмітка шукається за ID; рядок видалили — кажемо, а не падаємо", async () => {
-    const { id } = await savedCard("5", "21-23", "Олег", "tg");
-    calls = [];
+  it("бронь бота: нагадування з кнопкою «Відкрити бронь»; відмітка шукається за ID; рядок видалили — кажемо, а не падаємо", async () => {
+    addOleg();
     await cronAt("2026-11-20T19:30:00Z"); // 20:30
     const reminder = sentTo(ADMIN_CHAT).find((c) => String(c.payload.text).startsWith("⏰ Через 30 хв (21:00"))!;
     expect(reminder.payload.text).toBe("⏰ Через 30 хв (21:00–23:00): ПК 5 — Олег (tg)");
-    const [came] = buttons(reminder) as string[];
+    const [came, , open] = buttons(reminder) as string[];
+    expect(open).toBe(`https://t.me/res_bot?start=bk_${OLEG}`);
 
-    for (const r of sheetRows().filter((x) => x.botId === id)) for (let c = 0; c <= 20; c++) google.set(BOOKINGS, r.row, c, "");
+    for (let c = 0; c <= 20; c++) google.set(BOOKINGS, 11, c, "");
     await click(came!, reminder.payload._message_id, { chat: adminChat, thread: null });
     expect(last("editMessageText").payload.text).toContain("❗ Броні в таблиці вже немає — відмітку не записано");
   });
@@ -721,10 +408,9 @@ describe("закритий адмін-чат: нагадування і звед
   });
 
   it("журнал: /log у ЛС і в адмін-чаті — лише для адміністратора; хто, коли, що", async () => {
-    const { id, cardMsg } = await savedCard("5", "19-21", "Олег", "tg");
-    await dmClick(`d|${id}`, cardMsg);
-    await dmClick(`D|${id}`, cardMsg);
-    await dmClick("m:today", 1);
+    addOleg();
+    await dmClick(`ap:y:${OLEG}`, 1);
+    await dmClick(`ap:cc:${OLEG}`, 1);
 
     calls = [];
     await send("/log", { from: NON_ADMIN, chat: adminChat, thread: null });
@@ -735,9 +421,18 @@ describe("закритий адмін-чат: нагадування і звед
     const log = last("sendMessage").payload.text as string;
     expect(last("sendMessage").payload.chat_id).toBe(OWNER);
     expect(log).toContain("📜 <b>Останні дії</b>");
-    for (const what of ["Власник · 🔗 прив'язав гілку", "Сеня · ➕ бронь кнопками", "Сеня · ✅ записав", "Сеня · 🗑 скасував бронь", "Сеня · 📅 сьогодні"]) {
+    for (const what of ["Власник · 🔗 прив'язав гілку", "Сеня · ✅ відмітив «прийшов»", "Сеня · 🗑 скасував бронь"]) {
       expect(log).toContain(what);
     }
-    expect(log).toContain(`<code>${id}</code>`);
+    expect(log).toContain(`<code>${OLEG}</code>`);
+  });
+
+  it("кнопки старого адмін-меню і старих карток у ЛС — «застаріла, відкрийте адмін-панель»", async () => {
+    for (const data of ["m:today", "s|R-x", "nd:46346|R-x"]) {
+      calls = [];
+      await dmClick(data, 1);
+      expect(toasts()).toEqual(["Ця кнопка застаріла. Відкрийте 🛠 Адмін-панель: /admin"]);
+      expect(calls.some((c) => c.method === "sendMessage" || c.method === "editMessageText")).toBe(false);
+    }
   });
 });

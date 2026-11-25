@@ -58,6 +58,7 @@ describe("міграції", () => {
       "0003_prompts_generic.sql",
       "0004_reminders.sql",
       "0005_client_bookings.sql",
+      "0006_admins.sql",
     ]);
     expect(() => fakeD1()).not.toThrow();
   });

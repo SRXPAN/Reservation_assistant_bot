@@ -2,7 +2,8 @@
 
 import { complete } from "./bookings";
 import { esc } from "./card";
-import { isAdmin } from "./config";
+import { isAdminAsync } from "./admins";
+import { deepLink, type Env } from "./config";
 import type { Deps, Who } from "./flow";
 import { safeError } from "./log";
 import {
@@ -22,14 +23,19 @@ import { dayView, toEntries } from "./views";
 /** Ключі, старші за це, нікому не потрібні (броні вже минули). */
 const KEEP_DAYS = 14;
 
-const attendanceKeyboard = (id: number) => ({
-  inline_keyboard: [
-    [
-      { text: "✅ Прийшов", callback_data: `a:y|${id}` },
-      { text: "❌ Не прийшов", callback_data: `a:n|${id}` },
+/** [✅ Прийшов] [❌ Не прийшов] + для броні з ID — «Відкрити бронь» в адмін-панелі (ЛС). */
+function attendanceKeyboard(id: number, env: Env, bookingId: string | null) {
+  const open = bookingId ? deepLink(env, `bk_${bookingId}`) : null;
+  return {
+    inline_keyboard: [
+      [
+        { text: "✅ Прийшов", callback_data: `a:y|${id}` },
+        { text: "❌ Не прийшов", callback_data: `a:n|${id}` },
+      ],
+      ...(open ? [[{ text: "🔎 Відкрити бронь", url: open }]] : []),
     ],
-  ],
-});
+  };
+}
 
 /** Застовпити ключ до відправки: true — ми перші (дублів не буде навіть при двох запусках Cron одночасно). */
 async function claim(db: D1Database, a: Action, extra: { booking_id?: string | null; target?: string | null; text?: string | null }) {
@@ -96,7 +102,7 @@ export async function runReminders(d: Deps): Promise<RunResult> {
         parse_mode: "HTML",
         message_thread_id: channel.thread_id ?? undefined,
         link_preview_options: { is_disabled: true },
-        reply_markup: a.kind === "reminder" ? attendanceKeyboard(row!.id) : undefined,
+        reply_markup: a.kind === "reminder" ? attendanceKeyboard(row!.id, d.env, a.entry.id || null) : undefined,
       });
       await d.db.prepare("UPDATE sent_reminders SET chat_id = ?2, message_id = ?3 WHERE key = ?1").bind(a.key, channel.chat_id, msg.message_id).run();
       sent++;
@@ -165,7 +171,7 @@ export async function onAttendance(
   who: Who,
   answer: (r: { toast?: string; alert?: boolean }) => Promise<void>,
 ): Promise<void> {
-  if (!isAdmin(who.id, d.env)) return answer({ toast: "Немає доступу." });
+  if (!(await isAdminAsync(d.db, who.id, d.env))) return answer({ toast: "Немає доступу." });
   const r = await d.db.prepare("SELECT * FROM sent_reminders WHERE id = ?1").bind(q.reminderId).first<ReminderRow>();
   if (!r || r.chat_id !== q.chat_id || r.message_id !== q.message_id) return answer({ toast: "Нагадування застаріло" });
   await answer({ toast: "Записую в таблицю…" });
@@ -204,7 +210,7 @@ export async function onAttendance(
   await d.api
     .editMessageText(q.chat_id, q.message_id, `${r.text ?? ""}\n\n${status}`, {
       parse_mode: "HTML",
-      reply_markup: attendanceKeyboard(r.id), // можна передумати і натиснути іншу кнопку
+      reply_markup: attendanceKeyboard(r.id, d.env, r.booking_id), // можна передумати і натиснути іншу кнопку
       link_preview_options: { is_disabled: true },
     })
     .catch((err) => {

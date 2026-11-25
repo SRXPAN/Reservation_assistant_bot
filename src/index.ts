@@ -2,11 +2,11 @@ import { Api } from "grammy";
 import type { Update } from "grammy/types";
 import { createBot } from "./bot";
 import type { Env } from "./config";
-import { verifyCard, type Deps } from "./flow";
+import type { Deps } from "./flow";
 import { safeError } from "./log";
 import { runReminders, type RunResult } from "./reminders";
 import { loadSettings } from "./sheet";
-import { getAdminChannel, getBinding, pendingVerifications } from "./store";
+import { getAdminChannel, getBinding } from "./store";
 
 const ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member"] as const;
 const SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token";
@@ -54,23 +54,10 @@ function cronDeps(env: Env, deadline: number, inject: Inject): Deps {
   };
 }
 
-/** Дочитати статус K для записаних броней, які не встигли перевірити одразу. */
-export async function runPendingVerifications(env: Env, deadline: number, inject: Inject = {}): Promise<number> {
-  const cards = await pendingVerifications(env.DB);
-  if (!cards.length) return 0;
-  const deps = cronDeps(env, deadline, inject);
-  let done = 0;
-  for (const card of cards) if ((await verifyCard(deps, card.id)) === "done") done++;
-  return done;
-}
-
-/** Усе, що робить Cron кожні 5 хв: нагадування/зведення і дочитування статусів K. */
-export async function runCron(env: Env, inject: Inject = {}): Promise<{ reminders: RunResult; verified: number }> {
+/** Усе, що робить Cron кожні 5 хв: нагадування клієнтам у ЛС, нагадування і зведення в адмін-чат. */
+export async function runCron(env: Env, inject: Inject = {}): Promise<{ reminders: RunResult }> {
   const deadline = Date.now() + CRON_BUDGET_MS;
-  // Нагадування — першими: вони чутливі до часу, а статус K може зачекати.
-  const reminders = await runReminders(cronDeps(env, deadline, inject));
-  const verified = await runPendingVerifications(env, deadline, inject);
-  return { reminders, verified };
+  return { reminders: await runReminders(cronDeps(env, deadline, inject)) };
 }
 
 export default {
@@ -100,6 +87,14 @@ export default {
       const api = new Api(env.BOT_TOKEN);
       await api.setWebhook(`${url.origin}/webhook`, { secret_token: env.WEBHOOK_SECRET, allowed_updates: ALLOWED_UPDATES });
       await api.setMyCommands([{ command: "start", description: "Меню бронювання" }]);
+      // Власнику в його ЛС — ще й /admin (іншим адмінам бот додає його сам, коли їх додають кнопками).
+      await api.setMyCommands(
+        [
+          { command: "start", description: "Головне меню" },
+          { command: "admin", description: "Адмін-панель" },
+        ],
+        { scope: { type: "chat", chat_id: Number(env.OWNER_ID) } },
+      ).catch(() => {});
       const me = await api.getMe();
       // Скопіюйте bot_info у BOT_INFO в wrangler.toml, щоб бот не викликав getMe на кожен запит.
       return Response.json({ ok: true, webhook: `${url.origin}/webhook`, bot_info: JSON.stringify(me) });
@@ -108,8 +103,8 @@ export default {
     // Ручний запуск того самого, що робить Cron (без дублів — ті самі ключі).
     if (url.pathname === "/run-check") return Response.json(await runCron(env));
 
-    // Стан: вебхук у Telegram, доступ до таблиці (ключ Google), публічна гілка, адмін-чат, черга перевірок K.
-    const [telegram, sheet, binding, pending] = await Promise.all([
+    // Стан: вебхук у Telegram, доступ до таблиці (ключ Google), публічна гілка, адмін-чат.
+    const [telegram, sheet, binding] = await Promise.all([
       new Api(env.BOT_TOKEN)
         .getWebhookInfo()
         .then((info) => ({
@@ -123,7 +118,6 @@ export default {
         .then((s) => ({ ok: true, pcs: s.pcList.length, stream: s.pcList.filter((p) => s.zones[p] === "Stream") }))
         .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) })),
       getBinding(env.DB),
-      env.DB.prepare("SELECT count(*) AS n FROM cards WHERE verify_pending = 1").first<{ n: number }>(),
     ]);
     const admin_channel = getAdminChannel(env);
     // Адмін-чат у тій самій групі, що й публічна гілка, — учасники групи бачили б персональні дані.
@@ -132,15 +126,15 @@ export default {
       : binding && binding.chat_id === admin_channel.chat_id
         ? "ADMIN_CHAT_ID збігається з групою публічної гілки — винесіть адмін-чат в окрему закриту групу"
         : null;
-    return Response.json({ telegram, sheet, binding, admin_channel, admin_channel_warning, verify_pending: pending?.n ?? 0, bot_info_cached: Boolean(env.BOT_INFO) });
+    return Response.json({ telegram, sheet, binding, admin_channel, admin_channel_warning, bot_info_cached: Boolean(env.BOT_INFO) });
   },
 
-  // Кожні 5 хв: нагадування за 30 хв, зведення в годину відкриття, дочитування статусів K.
+  // Кожні 5 хв: нагадування за 30 хв, зведення в годину відкриття.
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       runCron(env)
         .then((r) => {
-          if (r.reminders.sent || r.reminders.failed || r.verified) console.log("Cron:", JSON.stringify(r));
+          if (r.reminders.sent || r.reminders.failed) console.log("Cron:", JSON.stringify(r));
         })
         .catch((err) => console.error("Cron завершився помилкою", safeError(err))),
     );

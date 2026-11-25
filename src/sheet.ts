@@ -10,15 +10,18 @@
 import {
   FIRST_ROW,
   LAST_ROW,
+  bookingFromRows,
   bookingInterval,
   complete,
   findConflicts,
   freeRows,
   parseBookingRows,
   pcsInRange,
+  rowFingerprint,
   rowValues,
   splitIntoRuns,
   toPublicBusySlots,
+  type Conflict,
   type NewBooking,
   type PublicSlotSummary,
   type SheetBooking,
@@ -443,6 +446,76 @@ export async function replaceBooking(ctx: SheetCtx, booking: NewBooking, id: str
       await batchClear(ctx, leftover.flatMap((row) => [range(BOOKINGS, `A${row}:H${row}`), range(BOOKINGS, `U${row}`)]));
     }
     return rows;
+  }, LOCK_OPTS);
+}
+
+/** Зміна броні накладається на інші броні — з ким саме (для адміна, з іменами). */
+export class BookingOverlapError extends Error {
+  constructor(readonly conflicts: Conflict[]) {
+    super("На цей час ці ПК уже зайняті");
+  }
+}
+
+/**
+ * Змінити бронь за ID під замком: перечитати свіжу таблицю, застосувати `change` до поточних даних,
+ * перевірити години й накладки (без рядків самої броні) і записати в ті самі рядки (+ вільні / − зайві).
+ */
+export async function changeBooking(
+  ctx: SheetCtx,
+  id: string,
+  settings: { pcList: number[]; schedule: DaySchedule[] },
+  change: (current: NewBooking) => NewBooking,
+): Promise<{ before: NewBooking; after: NewBooking; rows: number[] }> {
+  return withLock(ctx.db, WRITE_LOCK, async () => {
+    const [raw] = await batchGet(ctx, [range(BOOKINGS, `A${FIRST_ROW}:U${LAST_ROW}`)]);
+    const fresh = parseBookingRows(raw ?? []);
+    const own = fresh.filter((b) => b.botId === id);
+    const before = bookingFromRows(own, settings.pcList);
+    if (!before) throw new BookingMissingError();
+    const after = change(before);
+    const runs = splitIntoRuns(after.pcs, settings.pcList);
+    if (!runs.length) throw new Error("Жодного ПК зі списку «Налаштування» не вибрано");
+    const { start, end } = bookingInterval(after.date, after.from, after.to);
+    if (!isWithinHours(settings.schedule, after.date, start, end)) throw new BookingOutOfHoursError();
+    const conflicts = findConflicts({ pcs: after.pcs, start, end }, fresh, id);
+    if (conflicts.length) throw new BookingOverlapError(conflicts);
+
+    const ownRows = own.map((b) => b.row).sort((a, b) => a - b);
+    const rows = ownRows.slice(0, runs.length);
+    if (rows.length < runs.length) {
+      const cells = Array.from({ length: LAST_ROW - FIRST_ROW + 1 }, (_, i) => ({ a: raw?.[i]?.[0], b: raw?.[i]?.[1], f: raw?.[i]?.[5] }));
+      const extra = freeRows(cells).filter((r) => !ownRows.includes(r));
+      rows.push(...extra.slice(0, runs.length - rows.length));
+      if (rows.length < runs.length) throw new SheetFullError(runs.length - ownRows.length);
+    }
+    await batchUpdate(
+      ctx,
+      rows.flatMap((row, i) => [
+        { range: range(BOOKINGS, `A${row}:H${row}`), values: [rowValues(after, runs[i]!)] },
+        { range: range(BOOKINGS, `U${row}`), values: [[id]] },
+      ]),
+    );
+    const leftover = ownRows.slice(runs.length);
+    if (leftover.length) await batchClear(ctx, leftover.flatMap((row) => [range(BOOKINGS, `A${row}:H${row}`), range(BOOKINGS, `U${row}`)]));
+    return { before, after, rows };
+  }, LOCK_OPTS);
+}
+
+/**
+ * Ручному рядку (внесеному в таблицю без бота) дати ID у колонці U, щоб ним можна було керувати кнопками.
+ * Рядок шукаємо за відбитком: спершу на тому ж місці, потім будь-де (таблицю могли пересортувати).
+ * Повертає ID (новий або вже наявний) або null — такого рядка більше немає.
+ */
+export async function adoptManualRow(ctx: SheetCtx, row: number, fp: string, newId: string): Promise<string | null> {
+  return withLock(ctx.db, WRITE_LOCK, async () => {
+    const [raw] = await batchGet(ctx, [range(BOOKINGS, `A${FIRST_ROW}:U${LAST_ROW}`)]);
+    const fresh = parseBookingRows(raw ?? []);
+    const match = (b: SheetBooking) => rowFingerprint(b) === fp;
+    const found = fresh.find((b) => b.row === row && match(b)) ?? fresh.find((b) => !b.botId && match(b));
+    if (!found) return null;
+    if (found.botId) return found.botId;
+    await batchUpdate(ctx, [{ range: range(BOOKINGS, `U${found.row}`), values: [[newId]] }]);
+    return newId;
   }, LOCK_OPTS);
 }
 

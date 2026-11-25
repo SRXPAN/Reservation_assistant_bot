@@ -69,3 +69,12 @@ export function getBotUsername(env: Env, fallback?: string): string | null {
 }
 
 export const sheetUrl = (sheetId: string) => `https://docs.google.com/spreadsheets/d/${sheetId}/edit`;
+
+/** Посилання, що відкриває ЛС з ботом з параметром: t.me/<бот>?start=<payload>. null — username невідомий. */
+export function deepLink(env: Env, payload: string, fallbackUsername?: string): string | null {
+  const username = getBotUsername(env, fallbackUsername);
+  return username ? `https://t.me/${username}?start=${payload}` : null;
+}
+
+/** Telegram ID самого бота (перша частина токена «123456:ABC…»). */
+export const botIdOf = (env: Env): number => Number(String(env.BOT_TOKEN ?? "").split(":")[0]) || 0;
