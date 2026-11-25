@@ -5,13 +5,16 @@
 import {
   allocateContiguousPCs,
   availableZones,
+  complete,
   findAvailableDurations,
   findAvailableStartTimes,
   intervalToBookingTime,
+  isOkStatus,
   newBookingId,
   zonePCs,
   type NewBooking,
   type PublicSlotSummary,
+  type SheetBooking,
 } from "./bookings";
 import {
   adminClientCancelledText,
@@ -33,8 +36,10 @@ import {
   durationLabel,
   esc,
   pcsLabel,
+  type ClientConfirmView,
   type Keyboard,
 } from "./card";
+import { LockBusyError } from "./db";
 import type { CallbackResult, Deps } from "./flow";
 import { windowOf } from "./hours";
 import { safeError } from "./log";
@@ -43,12 +48,14 @@ import {
   BookingConflictError,
   BookingOutOfHoursError,
   SheetFullError,
+  WriteVerifyError,
   clearBooking,
   loadSettings,
   placeClientBooking,
   readAuthorizedClientBooking,
   readClientOwnBookings,
   readPublicSnapshot,
+  verifyBooking,
   type Settings,
 } from "./sheet";
 import {
@@ -57,6 +64,7 @@ import {
   getAdminChannel,
   getAuthorizedClientBooking,
   getClientSession,
+  listClientBookings,
   markClientBookingCancelled,
   saveClientBooking,
   saveClientSession,
@@ -127,8 +135,9 @@ async function cleanupPhonePrompt(d: Deps, chatId: number, data: ClientWizardDat
   if (rm) await d.api.deleteMessage(chatId, rm.message_id).catch(() => {});
 }
 
+/** Повідомлення з персональними даними — лише в закритий адмін-чат (ADMIN_CHAT_ID); без нього — нікуди. */
 async function notifyAdmins(d: Deps, text: string) {
-  const channel = await getAdminChannel(d.db, d.env);
+  const channel = getAdminChannel(d.env);
   if (!channel) return;
   await d.api
     .sendMessage(channel.chat_id, text, {
@@ -346,17 +355,7 @@ async function showContactStep(d: Deps, chatId: number, msgId: number, user: Cli
 
 async function showConfirmStep(d: Deps, chatId: number, msgId: number, userId: number, data: ClientWizardData, settings: Settings) {
   await saveClientSession(d.db, { user_id: userId, message_id: msgId, step: "confirm", data });
-  const details = clientConfirmDetails(
-    {
-      startAbs: data.startAbs!,
-      durationMin: data.durationMin!,
-      zone: data.zone!,
-      pcs: data.pcs!,
-      name: data.name!,
-      contact: data.contact!,
-    },
-    settings.pcList,
-  );
+  const details = clientConfirmDetails(viewOf(data), settings.pcList);
   await editWizard(
     d,
     chatId,
@@ -438,6 +437,300 @@ async function performClientCancel(
       ],
     ],
   });
+}
+
+/* ───────────── підтвердження броні (c:ok) ───────────── */
+
+/** Ліміт активних броней досягнуто (перевіряється під замком запису, на свіжій таблиці). */
+class ClientLimitError extends Error {}
+/** Не вдалося прив'язати бронь до клієнта в D1 — у таблицю нічого не писали. */
+class ClientLinkError extends Error {
+  constructor() {
+    super("Не вдалося прив'язати бронь до клієнта в D1");
+  }
+}
+
+const LINK_ATTEMPTS = 3;
+
+const viewOf = (data: ClientWizardData): ClientConfirmView => ({
+  startAbs: data.startAbs!,
+  durationMin: data.durationMin!,
+  zone: data.zone!,
+  pcs: data.pcs!,
+  name: data.name!,
+  contact: data.contact!,
+});
+
+const doneKeyboard = (): Keyboard => ({
+  inline_keyboard: [
+    [{ text: "📋 Мої броні", callback_data: "c:my" }],
+    [{ text: "🏠 Головне меню", callback_data: "c:menu" }],
+  ],
+});
+
+/** Прив'язати ID броні до клієнта в D1, з повторними спробами. */
+async function linkClientBooking(d: Deps, id: string, userId: number): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await saveClientBooking(d.db, id, userId);
+      return;
+    } catch (err) {
+      console.error("Прив'язка броні до клієнта в D1", id, `спроба ${attempt}/${LINK_ATTEMPTS}`, safeError(err));
+      if (attempt >= LINK_ATTEMPTS) throw new ClientLinkError();
+      await new Promise((r) => setTimeout(r, 250 * attempt));
+    }
+  }
+}
+
+/** Під замком запису: скільки в клієнта активних майбутніх броней у свіжій таблиці (як «Мої броні»). */
+async function assertClientLimit(d: Deps, fresh: SheetBooking[], userId: number, newId: string): Promise<void> {
+  const mine = new Set((await listClientBookings(d.db, userId)).map((r) => r.booking_id));
+  mine.delete(newId);
+  const at = nowMin(d);
+  const active = new Set<string>();
+  for (const raw of fresh) {
+    if (!raw.botId || !mine.has(raw.botId)) continue;
+    const b = complete(raw);
+    if (b && b.end > at) active.add(raw.botId);
+  }
+  if (active.size >= MAX_CLIENT_BOOKINGS) throw new ClientLimitError();
+}
+
+type VerifyOutcome = { kind: "ok"; statuses: string[] } | { kind: "missing"; reason: string } | { kind: "later" };
+
+/** Перечитати бронь після запису (як verifyCard в адмінській гілці), у межах бюджету waitUntil. */
+async function verifyClientBooking(d: Deps, id: string, expected: number): Promise<VerifyOutcome> {
+  const budget = d.deadline - Date.now() - 1_500;
+  if (budget < 3_000) return { kind: "later" };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      verifyBooking(d.sheet, id, expected),
+      new Promise<null>((r) => {
+        timer = setTimeout(() => r(null), budget);
+      }),
+    ]);
+    return result ? { kind: "ok", statuses: result.statuses } : { kind: "later" };
+  } catch (err) {
+    if (err instanceof WriteVerifyError) return { kind: "missing", reason: err.message };
+    console.error("Перевірка клієнтської броні", id, safeError(err));
+    return { kind: "later" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Повернути клієнта на крок підтвердження з поясненням і кнопками «Підтвердити / Змінити / Скасувати». */
+async function showConfirmRetry(
+  d: Deps,
+  q: { chat_id: number; message_id: number },
+  userId: number,
+  data: ClientWizardData,
+  settings: Settings | null,
+  notice: string,
+) {
+  await saveClientSession(d.db, { user_id: userId, message_id: q.message_id, step: "confirm", data });
+  const details = settings ? `\n\n${clientConfirmDetails(viewOf(data), settings.pcList)}` : "";
+  await editWizard(
+    d,
+    q.chat_id,
+    q.message_id,
+    `⚠️ ${notice}${details}\n\nНатисніть «Підтвердити бронь», щоб спробувати ще раз.`,
+    clientConfirmKeyboard(),
+  );
+}
+
+/**
+ * [✅ Підтвердити бронь]. Порядок: прив'язка в D1 → запис у таблицю під замком (там же — ліміт броней,
+ * години й накладки на свіжих даних) → перечитування. Так у таблиці не з'являється бронь без власника:
+ * якщо D1 недоступна, у таблицю нічого не пишемо, а зайвий запис у D1 без рядка в таблиці нічого не показує.
+ */
+async function confirmClientBooking(
+  d: Deps,
+  q: { chat_id: number; message_id: number },
+  user: ClientUser,
+  data: ClientWizardData,
+  answer: Answer,
+): Promise<void> {
+  if (!(await transitionClientSession(d.db, user.id, "confirm", "saving"))) {
+    return answer({ toast: "Бронювання вже обробляється…" });
+  }
+  await answer({ toast: "Записую бронь…" });
+  await editWizard(d, q.chat_id, q.message_id, "⏳ <b>Перевіряю доступність та записую бронь…</b>", { inline_keyboard: [] });
+
+  const { date, from, to } = intervalToBookingTime(data.startAbs!, data.startAbs! + data.durationMin!);
+  const booking: NewBooking = { date, pcs: data.pcs!, from, to, name: data.name!, contact: data.contact!, note: CLIENT_NOTE };
+  const id = newBookingId(now(d).getTime());
+  let settings: Settings | null = null;
+  let linked = false;
+  let rows: number[];
+  try {
+    settings = await loadSettings(d.sheet);
+    await linkClientBooking(d, id, user.id);
+    linked = true;
+    rows = await placeClientBooking(d.sheet, booking, id, settings.pcList, settings.schedule, settings.zones, {
+      beforeWrite: (fresh) => assertClientLimit(d, fresh, user.id, id),
+    });
+  } catch (err) {
+    return onConfirmError(d, q, user, data, settings, { id, linked }, err);
+  }
+
+  await clearClientSession(d.db, user.id);
+  await audit(d.db, {
+    user_id: user.id,
+    user_name: user.displayName,
+    action: "client_book",
+    card_id: id,
+    details: { rows, pcs: booking.pcs, date: booking.date, from: booking.from, to: booking.to },
+  });
+  const view = viewOf(data);
+  const details = clientConfirmDetails(view, settings.pcList);
+  const adminText = adminNewClientBookingText(view, settings.pcList);
+  // Бронь уже в таблиці: збій Telegram на редагуванні не має зупиняти сповіщення адмінам і перевірку.
+  const show = (text: string, kb: Keyboard) =>
+    editWizard(d, q.chat_id, q.message_id, text, kb).catch((err) => console.error("Повідомлення клієнту про бронь", id, safeError(err)));
+  // Перечитування таблиці після запису йде ~17 с — показуємо бронь одразу, з явним статусом «перевіряється».
+  await show(`✅ <b>Бронь записано!</b>\n\n${details}\n\n⏳ Перевіряю запис у таблиці…`, { inline_keyboard: [] });
+  await notifyAdmins(d, adminText);
+
+  const outcome = await verifyClientBooking(d, id, rows.length);
+  if (outcome.kind === "missing") {
+    await audit(d.db, { user_id: user.id, user_name: user.displayName, action: "client_verify_error", card_id: id, details: outcome.reason });
+    await notifyAdmins(d, `❗ Бронь клієнта <code>${esc(id)}</code> не підтвердилась у таблиці: ${esc(outcome.reason)}\n${adminText}`);
+    await show(`⚠️ <b>Таблиця не підтвердила вашу бронь.</b>\n\n${details}\n\nАдміністратора вже повідомлено — з вами зв'яжуться.`, doneKeyboard());
+    return;
+  }
+  if (outcome.kind === "ok" && !outcome.statuses.every(isOkStatus)) {
+    const k = outcome.statuses.join(" | ");
+    await audit(d.db, { action: "client_verify_mismatch", card_id: id, details: { k } });
+    await notifyAdmins(d, `⚠ Для броні клієнта <code>${esc(id)}</code> таблиця показує «${esc(k)}» — перевірте.\n${adminText}`);
+  }
+  const title = outcome.kind === "ok" ? "✅ <b>Бронь підтверджено!</b>" : "✅ <b>Бронь записано!</b>";
+  await show(`${title}\n\n${details}\n\nЧекаємо на вас у клубі! Нагадаємо за 30 хв до початку.`, doneKeyboard());
+}
+
+async function onConfirmError(
+  d: Deps,
+  q: { chat_id: number; message_id: number },
+  user: ClientUser,
+  data: ClientWizardData,
+  settings: Settings | null,
+  attempt: { id: string; linked: boolean },
+  err: unknown,
+): Promise<void> {
+  // Ці помилки виникають до запису в таблицю — прив'язку в D1 можна закрити.
+  const beforeWrite =
+    err instanceof ClientLimitError ||
+    err instanceof BookingConflictError ||
+    err instanceof BookingOutOfHoursError ||
+    err instanceof SheetFullError ||
+    err instanceof LockBusyError;
+  if (attempt.linked && beforeWrite) {
+    await markClientBookingCancelled(d.db, attempt.id).catch((e) => console.error("Закриття прив'язки броні", attempt.id, safeError(e)));
+  }
+
+  if (err instanceof ClientLimitError) {
+    await clearClientSession(d.db, user.id);
+    await editWizard(
+      d,
+      q.chat_id,
+      q.message_id,
+      `⚠️ У вас уже є <b>${MAX_CLIENT_BOOKINGS}</b> активні броні. Скасуйте одну в «Мої броні», щоб створити нову.`,
+      {
+        inline_keyboard: [
+          [{ text: "📋 Мої броні", callback_data: "c:my" }],
+          [{ text: "⬅️ Головне меню", callback_data: "c:menu" }],
+        ],
+      },
+    );
+    return;
+  }
+
+  if (err instanceof BookingConflictError && settings) {
+    const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
+    const slots = findAvailableStartTimes({
+      daySerial: data.daySerial!,
+      schedule: settings.schedule,
+      zonePcs: zPcs,
+      count: data.count!,
+      bookings: err.busySlots,
+      nowAbs: nowMin(d),
+      stepMinutes: 60,
+      minDurationMinutes: 60,
+      preferredPcs: data.preferredPcs,
+    });
+    const nearest = [...slots]
+      .sort((a, b) => Math.abs(a - data.startAbs!) - Math.abs(b - data.startAbs!))
+      .slice(0, 8)
+      .sort((a, b) => a - b);
+
+    const nextData: ClientWizardData = {
+      daySerial: data.daySerial,
+      zone: data.zone,
+      count: data.count,
+      preferredPcs: data.preferredPcs,
+      name: data.name,
+      contact: data.contact,
+    };
+    await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "time", data: nextData });
+    const head = headerSummary(nextData, settings.pcList);
+    if (nearest.length) {
+      await editWizard(
+        d,
+        q.chat_id,
+        q.message_id,
+        `${head}\n\n⚠️ <b>На жаль, ці ПК щойно зайняли.</b>\nОберіть найближчий вільний час початку:`,
+        clientTimeKeyboard(nearest, data.daySerial!),
+      );
+    } else {
+      await editWizard(
+        d,
+        q.chat_id,
+        q.message_id,
+        `${head}\n\n⚠️ <b>На жаль, ці ПК щойно зайняли, і на цей день вільного часу більше немає.</b>`,
+        {
+          inline_keyboard: [
+            [
+              { text: "⬅️ Назад", callback_data: "c:back" },
+              { text: "❌ Скасувати", callback_data: "c:cancel" },
+            ],
+          ],
+        },
+      );
+    }
+    return;
+  }
+
+  if (err instanceof BookingOutOfHoursError || err instanceof SheetFullError) {
+    await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "confirm", data });
+    await editWizard(d, q.chat_id, q.message_id, `⚠️ ${esc(err.message)}`, {
+      inline_keyboard: [
+        [
+          { text: "⬅️ Назад", callback_data: "c:back" },
+          { text: "🏠 Головне меню", callback_data: "c:menu" },
+        ],
+      ],
+    });
+    return;
+  }
+
+  if (err instanceof LockBusyError) {
+    return showConfirmRetry(d, q, user.id, data, settings, "Таблицю зараз записує хтось інший — спробуйте ще раз за кілька секунд.");
+  }
+
+  // Збій прив'язки вже залоговано в linkClientBooking (кожна спроба).
+  if (!(err instanceof ClientLinkError)) console.error("Запис клієнтської броні", attempt.id, safeError(err));
+  if (attempt.linked) {
+    // Помилка під час запису в таблицю: рядок міг і записатися. Прив'язку в D1 лишаємо (без рядка вона нічого
+    // не показує), а адмінам — сигнал перевірити таблицю.
+    await audit(d.db, { user_id: user.id, user_name: user.displayName, action: "client_book_error", card_id: attempt.id, details: String(err) });
+    await notifyAdmins(
+      d,
+      `❗ Запис броні клієнта <code>${esc(attempt.id)}</code> завершився помилкою — рядок міг записатися. Перевірте таблицю (колонка U).` +
+        (settings ? `\n${adminNewClientBookingText(viewOf(data), settings.pcList)}` : ""),
+    );
+  }
+  await showConfirmRetry(d, q, user.id, data, settings, "Не вдалося записати бронь через тимчасову помилку.");
 }
 
 /* ───────────── публічні обробники (тільки chatType === 'private') ───────────── */
@@ -902,17 +1195,7 @@ async function handleClientCallback(
   if (dataStr === "c:edit") {
     await answer({});
     const settings = await loadSettings(d.sheet);
-    const details = clientConfirmDetails(
-      {
-        startAbs: data.startAbs!,
-        durationMin: data.durationMin!,
-        zone: data.zone!,
-        pcs: data.pcs!,
-        name: data.name!,
-        contact: data.contact!,
-      },
-      settings.pcList,
-    );
+    const details = clientConfirmDetails(viewOf(data), settings.pcList);
     await editWizard(d, q.chat_id, q.message_id, `✏️ <b>Що бажаєте змінити?</b>\n\n${details}`, clientEditMenuKeyboard());
     return;
   }
@@ -946,156 +1229,7 @@ async function handleClientCallback(
     return;
   }
 
-  if (dataStr === "c:ok") {
-    if (!(await transitionClientSession(d.db, user.id, "confirm", "saving"))) {
-      return answer({ toast: "Бронювання вже обробляється…" });
-    }
-    await answer({ toast: "Записую бронь…" });
-    await editWizard(d, q.chat_id, q.message_id, "⏳ <b>Перевіряю доступність та записую бронь…</b>", { inline_keyboard: [] });
-
-    const { bookings, settings } = await readClientOwnBookings(d.sheet, d.db, user.id, nowMin(d));
-    if (bookings.length >= MAX_CLIENT_BOOKINGS) {
-      await clearClientSession(d.db, user.id);
-      await editWizard(
-        d,
-        q.chat_id,
-        q.message_id,
-        `⚠️ У вас уже є <b>${MAX_CLIENT_BOOKINGS}</b> активні броні. Скасуйте одну в «Мої броні», щоб створити нову.`,
-        {
-          inline_keyboard: [
-            [{ text: "📋 Мої броні", callback_data: "c:my" }],
-            [{ text: "⬅️ Головне меню", callback_data: "c:menu" }],
-          ],
-        },
-      );
-      return;
-    }
-
-    const { date, from, to } = intervalToBookingTime(data.startAbs!, data.startAbs! + data.durationMin!);
-    const booking: NewBooking = {
-      date,
-      pcs: data.pcs!,
-      from,
-      to,
-      name: data.name!,
-      contact: data.contact!,
-      note: CLIENT_NOTE,
-    };
-    const id = newBookingId(now(d).getTime());
-
-    try {
-      const rows = await placeClientBooking(d.sheet, booking, id, settings.pcList, settings.schedule, settings.zones);
-      await saveClientBooking(d.db, id, user.id);
-      await clearClientSession(d.db, user.id);
-      await audit(d.db, {
-        user_id: user.id,
-        user_name: user.displayName,
-        action: "client_book",
-        card_id: id,
-        details: { rows, pcs: booking.pcs, date: booking.date, from: booking.from, to: booking.to },
-      });
-
-      const view = {
-        startAbs: data.startAbs!,
-        durationMin: data.durationMin!,
-        zone: data.zone!,
-        pcs: data.pcs!,
-        name: data.name!,
-        contact: data.contact!,
-      };
-      await editWizard(
-        d,
-        q.chat_id,
-        q.message_id,
-        `✅ <b>Бронь підтверджено!</b>\n\n${clientConfirmDetails(view, settings.pcList)}\n\nЧекаємо на вас у клубі! Нагадаємо за 30 хв до початку.`,
-        {
-          inline_keyboard: [
-            [{ text: "📋 Мої броні", callback_data: "c:my" }],
-            [{ text: "🏠 Головне меню", callback_data: "c:menu" }],
-          ],
-        },
-      );
-      await notifyAdmins(d, adminNewClientBookingText(view, settings.pcList));
-    } catch (err) {
-      if (err instanceof BookingConflictError) {
-        const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
-        const slots = findAvailableStartTimes({
-          daySerial: data.daySerial!,
-          schedule: settings.schedule,
-          zonePcs: zPcs,
-          count: data.count!,
-          bookings: err.busySlots,
-          nowAbs: nowMin(d),
-          stepMinutes: 60,
-          minDurationMinutes: 60,
-          preferredPcs: data.preferredPcs,
-        });
-        const nearest = [...slots]
-          .sort((a, b) => Math.abs(a - data.startAbs!) - Math.abs(b - data.startAbs!))
-          .slice(0, 8)
-          .sort((a, b) => a - b);
-
-        const nextData: ClientWizardData = {
-          daySerial: data.daySerial,
-          zone: data.zone,
-          count: data.count,
-          preferredPcs: data.preferredPcs,
-          name: data.name,
-          contact: data.contact,
-        };
-        await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "time", data: nextData });
-        const head = headerSummary(nextData, settings.pcList);
-        if (nearest.length) {
-          await editWizard(
-            d,
-            q.chat_id,
-            q.message_id,
-            `${head}\n\n⚠️ <b>На жаль, ці ПК щойно зайняли.</b>\nОберіть найближчий вільний час початку:`,
-            clientTimeKeyboard(nearest, data.daySerial!),
-          );
-        } else {
-          await editWizard(
-            d,
-            q.chat_id,
-            q.message_id,
-            `${head}\n\n⚠️ <b>На жаль, ці ПК щойно зайняли, і на цей день вільного часу більше немає.</b>`,
-            {
-              inline_keyboard: [
-                [
-                  { text: "⬅️ Назад", callback_data: "c:back" },
-                  { text: "❌ Скасувати", callback_data: "c:cancel" },
-                ],
-              ],
-            },
-          );
-        }
-        return;
-      }
-
-      if (err instanceof BookingOutOfHoursError || err instanceof SheetFullError) {
-        await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "confirm", data });
-        await editWizard(
-          d,
-          q.chat_id,
-          q.message_id,
-          `⚠️ ${esc(err.message)}`,
-          {
-            inline_keyboard: [
-              [
-                { text: "⬅️ Назад", callback_data: "c:back" },
-                { text: "🏠 Головне меню", callback_data: "c:menu" },
-              ],
-            ],
-          },
-        );
-        return;
-      }
-
-      await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "confirm", data });
-      throw err;
-    }
-    return;
-  }
+  if (dataStr === "c:ok") return confirmClientBooking(d, q, user, data, answer);
 
   await answer({});
 }

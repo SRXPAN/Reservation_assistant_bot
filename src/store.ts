@@ -188,10 +188,17 @@ export async function getAuthorizedClientBooking(
   return getClientBookingForUser(db, bookingId, userId);
 }
 
-/** Закритий адмін-канал: прив'язана гілка в D1 або резервний `ADMIN_CHAT_ID` з env. */
-export async function getAdminChannel(db: D1Database, env: Env): Promise<Binding | null> {
-  const binding = await getBinding(db);
-  if (binding) return binding;
+export interface AdminChannel {
+  chat_id: number;
+  thread_id: number | null;
+}
+
+/**
+ * Закритий адмін-чат — лише `ADMIN_CHAT_ID` (+ `ADMIN_THREAD_ID`) з env.
+ * Публічну гілку (`getBinding`) сюди не підставляємо ніколи: у неї не можна писати персональні дані.
+ * `null` — адмін-чат не задано: адмінські повідомлення не надсилаються.
+ */
+export function getAdminChannel(env: Env): AdminChannel | null {
   const chatId = Number(String(env.ADMIN_CHAT_ID ?? "").trim());
   if (!Number.isSafeInteger(chatId) || chatId === 0) return null;
   const threadRaw = Number(String(env.ADMIN_THREAD_ID ?? "").trim());

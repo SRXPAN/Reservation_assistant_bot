@@ -46,10 +46,13 @@ export interface RunResult {
   skipped?: string;
 }
 
-/** Надіслати все, що належить на зараз. Викликається з Cron кожні 5 хв (і /run-check). */
+/**
+ * Надіслати все, що належить на зараз. Викликається з Cron кожні 5 хв (і /run-check).
+ * Адмінські повідомлення (зведення, «Прийшов / Не прийшов») — лише в закритий адмін-чат; якщо його
+ * не задано, вони пропускаються. Особисті нагадування клієнтам у ЛС надсилаються завжди.
+ */
 export async function runReminders(d: Deps): Promise<RunResult> {
-  const binding = await getAdminChannel(d.db, d.env);
-  if (!binding) return { sent: 0, failed: 0, skipped: "гілку не прив'язано" };
+  const channel = getAdminChannel(d.env);
   const tz = d.env.TZ || "Europe/Warsaw";
   const now = nowAbs(tz, d.now ? d.now() : new Date());
 
@@ -60,13 +63,15 @@ export async function runReminders(d: Deps): Promise<RunResult> {
     .bind(`-${KEEP_DAYS} days`)
     .all<{ key: string }>();
   const sentSet = new Set(results.map((r) => r.key));
-  const actions = planNotifications({
-    entries,
-    schedule: snap.settings.schedule,
-    firstHour: snap.settings.firstHour,
-    now,
-    sent: sentSet,
-  });
+  const actions = channel
+    ? planNotifications({
+        entries,
+        schedule: snap.settings.schedule,
+        firstHour: snap.settings.firstHour,
+        now,
+        sent: sentSet,
+      })
+    : [];
 
   let sent = 0;
   let failed = 0;
@@ -84,16 +89,16 @@ export async function runReminders(d: Deps): Promise<RunResult> {
         text,
       };
     }
-    if (!(await claim(d.db, a, extra))) continue;
+    if (!channel || !(await claim(d.db, a, extra))) continue;
     try {
       const row = await d.db.prepare("SELECT id FROM sent_reminders WHERE key = ?1").bind(a.key).first<{ id: number }>();
-      const msg = await d.api.sendMessage(binding.chat_id, text, {
+      const msg = await d.api.sendMessage(channel.chat_id, text, {
         parse_mode: "HTML",
-        message_thread_id: binding.thread_id ?? undefined,
+        message_thread_id: channel.thread_id ?? undefined,
         link_preview_options: { is_disabled: true },
         reply_markup: a.kind === "reminder" ? attendanceKeyboard(row!.id) : undefined,
       });
-      await d.db.prepare("UPDATE sent_reminders SET chat_id = ?2, message_id = ?3 WHERE key = ?1").bind(a.key, binding.chat_id, msg.message_id).run();
+      await d.db.prepare("UPDATE sent_reminders SET chat_id = ?2, message_id = ?3 WHERE key = ?1").bind(a.key, channel.chat_id, msg.message_id).run();
       sent++;
     } catch (err) {
       // Не вдалося — звільняємо ключ, наступний запуск спробує ще раз.
@@ -132,7 +137,7 @@ export async function runReminders(d: Deps): Promise<RunResult> {
   }
 
   await d.db.prepare("DELETE FROM sent_reminders WHERE created_at < datetime('now', ?1)").bind(`-${KEEP_DAYS} days`).run();
-  return { sent, failed };
+  return channel ? { sent, failed } : { sent, failed, skipped: "адмін-чат не задано (ADMIN_CHAT_ID) — лише нагадування клієнтам у ЛС" };
 }
 
 export const clientReminderKeyboard = (bookingId: string) => ({

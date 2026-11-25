@@ -1,5 +1,5 @@
 // Інтеграційні тести клієнтського режиму в особистих повідомленнях (`chat.type === 'private'`).
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Api } from "grammy";
 import type { Update } from "grammy/types";
 import { parseBookingRows } from "../src/bookings";
@@ -10,7 +10,7 @@ import { resetTokenMemory } from "../src/google";
 import { runCron } from "../src/index";
 import { safeError } from "../src/log";
 import { BOOKINGS, SETTINGS } from "../src/sheet";
-import { getClientBooking, getClientSession } from "../src/store";
+import { getClientBooking, getClientSession, saveClientBooking } from "../src/store";
 import { dateToSerial } from "../src/time";
 import { FakeGoogle, makeServiceAccountKey } from "./fakeSheets";
 import { CLUB_HOURS_ROWS, PC_LIST, fakeD1, sheetRow } from "./helpers";
@@ -18,8 +18,11 @@ import { CLUB_HOURS_ROWS, PC_LIST, fakeD1, sheetRow } from "./helpers";
 const OWNER = 1000;
 const CLIENT_1 = 5001;
 const CLIENT_2 = 5002;
+/** Публічна група з гілкою «Reservation» (туди персональні дані не потрапляють ніколи). */
 const GROUP_CHAT = -100500;
 const THREAD = 7;
+/** Закритий адмін-чат (ADMIN_CHAT_ID). */
+const ADMIN_CHAT = -100777;
 const BOT_ID = 42;
 // Четвер 19.11.2026, 16:00 за Варшавою.
 const NOW = new Date("2026-11-19T15:00:00Z");
@@ -40,6 +43,8 @@ let env: Env;
 let google: FakeGoogle;
 let calls: Call[];
 let msgId: number;
+/** Скільки мс має обробник (бюджет waitUntil). */
+let budgetMs: number;
 
 beforeEach(() => {
   resetTokenMemory();
@@ -54,6 +59,7 @@ beforeEach(() => {
     WEBHOOK_SECRET: "s",
     GOOGLE_SA_KEY: rawKey,
     OWNER_ID: String(OWNER),
+    ADMIN_CHAT_ID: String(ADMIN_CHAT),
     TZ: "Europe/Warsaw",
     SHEET_ID: "SHEET",
     BOT_INFO: JSON.stringify({
@@ -68,10 +74,15 @@ beforeEach(() => {
   };
   calls = [];
   msgId = 100;
+  budgetMs = 60_000;
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 async function handle(update: Omit<Update, "update_id">, nowDate: Date = NOW) {
-  const bot = createBot(env, { deadline: Date.now() + 60_000, now: () => nowDate, fetch: google.fetch });
+  const bot = createBot(env, { deadline: Date.now() + budgetMs, now: () => nowDate, fetch: google.fetch });
   bot.api.config.use(async (_prev, method, payload) => {
     calls.push({ method, payload: payload as Record<string, any> });
     const chatId = (payload as any).chat_id ?? GROUP_CHAT;
@@ -253,9 +264,10 @@ describe("клієнтський самозапис у ЛС", () => {
     expect(await getClientBooking(env.DB, saved.botId)).toMatchObject({ client_tg_id: CLIENT_1, status: "active" });
     expect(await getClientSession(env.DB, CLIENT_1)).toBeNull();
 
-    // Сповіщення в прив'язану адмінську гілку.
-    const adminNote = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === GROUP_CHAT)!;
-    expect(adminNote.payload.message_thread_id).toBe(THREAD);
+    // Сповіщення — лише в закритий адмін-чат; у публічну гілку — нічого.
+    expect(calls.some((c) => c.payload.chat_id === GROUP_CHAT)).toBe(false);
+    const adminNote = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === ADMIN_CHAT)!;
+    expect(adminNote.payload.message_thread_id).toBeUndefined();
     expect(adminNote.payload.text).toContain("🆕 Нова бронь від клієнта:");
     expect(adminNote.payload.text).toContain("ПК 20–21 (2 ПК) (Regular)");
     expect(adminNote.payload.text).toContain("Олексій (@alex_gamer)");
@@ -385,7 +397,7 @@ describe("клієнтський самозапис у ЛС", () => {
     expect(parseBookingRows(google.read(`'${BOOKINGS}'!A10:U20`))).toHaveLength(1);
     expect(await getClientBooking(env.DB, bookingId)).toMatchObject({ status: "cancelled" });
 
-    const adminCancelMsg = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === GROUP_CHAT)!;
+    const adminCancelMsg = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === ADMIN_CHAT)!;
     expect(adminCancelMsg.payload.text).toContain("🗑 Клієнт скасував бронь:");
 
     // Тепер знову можна бронювати!
@@ -421,6 +433,8 @@ describe("клієнтський самозапис у ЛС", () => {
     });
     const cronRes = await runCron(env, { api, fetch: google.fetch, now: () => new Date("2026-11-20T17:30:00Z") });
     expect(cronRes.reminders.sent).toBe(3); // зведення адміну + нагадування адміну + нагадування клієнту
+    expect(calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === ADMIN_CHAT)).toHaveLength(2);
+    expect(calls.some((c) => c.payload.chat_id === GROUP_CHAT)).toBe(false);
 
     const clientRem = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === CLIENT_1)!;
     expect(clientRem.payload.text).toBe("⏰ Нагадуємо: ваша бронь ПК 20 починається о 19:00 (через 30 хв). Все в силі?");
@@ -452,7 +466,7 @@ describe("клієнтський самозапис у ЛС", () => {
     await clickPm(`c:rem:can:${bookingId}`, remMsgId, { username: "alex" });
     await clickPm(`c:rem:canok:${bookingId}`, remMsgId, { username: "alex" });
     expect(parseBookingRows(google.read(`'${BOOKINGS}'!A10:U20`))).toEqual([]);
-    expect(calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === GROUP_CHAT && String(c.payload.text).includes("Клієнт скасував бронь"))).toBe(true);
+    expect(calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === ADMIN_CHAT && String(c.payload.text).includes("Клієнт скасував бронь"))).toBe(true);
   });
 
   it("клієнт у DM бачить лише статус зайнятості без PII чужих гостей (c:info та накладка)", async () => {
@@ -548,5 +562,189 @@ describe("клієнтський самозапис у ЛС", () => {
     expect(out).not.toContain("Олександр");
     expect(out).toContain("[redacted-phone]");
     expect(out).toContain("[redacted-user]");
+  });
+});
+
+describe("підтвердження броні: збої, ліміт і перевірка після запису", () => {
+  beforeEach(bindGroup);
+
+  const alex = { username: "alex" };
+
+  /** Пройти майстер до кроку «Перевірте деталі» (пт, Regular, 1 ПК на 1 год). Повертає ID повідомлення майстра. */
+  async function toConfirm(hour = 19) {
+    await sendPm("/start", alex);
+    const w = msgId;
+    await clickPm("c:book", w, alex);
+    await clickPm(`c:d:${FRI}`, w, alex);
+    await clickPm("c:z:0", w, alex);
+    await clickPm("c:n:1", w, alex);
+    await clickPm(`c:t:${FRI * 1440 + hour * 60}`, w, alex);
+    await clickPm("c:dur:60", w, alex);
+    await clickPm("c:nm:tg", w, alex);
+    await clickPm("c:ct:skip", w, alex);
+    expect(lastText()).toContain("Перевірте деталі бронювання");
+    calls = [];
+    return w;
+  }
+
+  const clientRows = () => parseBookingRows(google.read(`'${BOOKINGS}'!A10:U30`)).filter((r) => r.note.startsWith(CLIENT_NOTE));
+  const adminMsgs = () => calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === ADMIN_CHAT).map((c) => String(c.payload.text));
+  const lastEdit = () => last("editMessageText").payload.text as string;
+  const linkStatuses = async () =>
+    (await env.DB.prepare("SELECT status FROM client_bookings ORDER BY created_at, booking_id").all<{ status: string }>()).results.map((r) => r.status);
+
+  function cronApi() {
+    const api = new Api(env.BOT_TOKEN);
+    api.config.use(async (_prev, method, payload) => {
+      calls.push({ method, payload: payload as Record<string, any> });
+      const chatId = (payload as any).chat_id;
+      const result = method === "sendMessage" ? { message_id: ++msgId, date: 0, chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" }, text: "" } : true;
+      return { ok: true, result } as any;
+    });
+    return api;
+  }
+
+  it("таблицю тримає інший запис (LockBusyError): «спробуйте ще раз» з кнопками, сесія — знову на підтвердженні; повтор — успіх", async () => {
+    const w = await toConfirm();
+    await env.DB.prepare("INSERT INTO locks (name, holder, expires_at) VALUES ('sheet_write', 'other', ?1)").bind(Date.now() + 600_000).run();
+
+    vi.useFakeTimers({ now: Date.now(), toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const pending = clickPm("c:ok", w, alex);
+    await vi.advanceTimersByTimeAsync(13_000); // замок чекаємо до 12 с
+    await pending;
+    vi.useRealTimers();
+
+    expect(lastEdit()).toContain("Таблицю зараз записує хтось інший");
+    expect(lastEdit()).toContain("Натисніть «Підтвердити бронь», щоб спробувати ще раз");
+    expect(buttons(last("editMessageText"))).toEqual(["c:ok", "c:edit", "c:cancel"]);
+    expect((await getClientSession(env.DB, CLIENT_1))!.step).toBe("confirm");
+    expect(clientRows()).toEqual([]);
+    expect(await linkStatuses()).toEqual(["cancelled"]);
+
+    await env.DB.prepare("DELETE FROM locks").run();
+    await clickPm("c:ok", w, alex);
+    expect(lastEdit()).toContain("✅ <b>Бронь підтверджено!</b>");
+    expect(clientRows()).toHaveLength(1);
+  });
+
+  it("D1 недоступна: 3 спроби прив'язки, у таблицю нічого не пишемо, клієнт — «спробуйте ще раз»", async () => {
+    const w = await toConfirm();
+    const realDb = env.DB;
+    let attempts = 0;
+    env.DB = {
+      prepare: (sql: string) => {
+        if (!sql.includes("INTO client_bookings")) return realDb.prepare(sql);
+        attempts++;
+        return { bind: () => ({ run: async () => Promise.reject(new Error("D1_ERROR: unavailable")) }) };
+      },
+    } as unknown as D1Database;
+
+    await clickPm("c:ok", w, alex);
+    expect(attempts).toBe(3);
+    expect(lastEdit()).toContain("Не вдалося записати бронь через тимчасову помилку");
+    expect(buttons(last("editMessageText"))).toEqual(["c:ok", "c:edit", "c:cancel"]);
+    expect(google.calls.some((c) => c.url.includes("batchUpdate"))).toBe(false);
+    expect(adminMsgs()).toEqual([]);
+
+    env.DB = realDb;
+    await clickPm("c:ok", w, alex);
+    expect(lastEdit()).toContain("✅ <b>Бронь підтверджено!</b>");
+    const [row] = clientRows();
+    expect(await getClientBooking(env.DB, row!.botId)).toMatchObject({ client_tg_id: CLIENT_1, status: "active" });
+  });
+
+  it("запис у таблицю обірвався (мережа): клієнт — «спробуйте ще раз», адмінам — сигнал перевірити таблицю", async () => {
+    const w = await toConfirm();
+    google.onUpdate = () => {
+      throw new Error("socket hang up");
+    };
+    await clickPm("c:ok", w, alex);
+    expect(lastEdit()).toContain("Не вдалося записати бронь через тимчасову помилку");
+    expect(buttons(last("editMessageText"))).toEqual(["c:ok", "c:edit", "c:cancel"]);
+    expect(adminMsgs()).toHaveLength(1);
+    expect(adminMsgs()[0]).toContain("завершився помилкою — рядок міг записатися");
+    // Прив'язка в D1 лишається (рядок міг записатися), але без рядка в таблиці її ніде не видно.
+    expect(await linkStatuses()).toEqual(["active"]);
+    expect(clientRows()).toEqual([]);
+
+    google.onUpdate = undefined;
+    await clickPm("c:ok", w, alex);
+    expect(lastEdit()).toContain("✅ <b>Бронь підтверджено!</b>");
+    expect(clientRows()).toHaveLength(1);
+  });
+
+  it("ліміт перевіряється під замком на свіжій таблиці: друга бронь з'явилась, поки клієнт підтверджував — третю не пишемо", async () => {
+    const w1 = await toConfirm(18);
+    await clickPm("c:ok", w1, alex);
+    expect(clientRows()).toHaveLength(1);
+
+    const w2 = await toConfirm(20); // на старті майстра бронь одна — ліміт не заважає
+    // Тим часом з'явилась ще одна бронь цього клієнта.
+    google.setRow(BOOKINGS, 20, sheetRow({ date: FRI, b: 9, from: "22:00", to: "23:00", name: "Олексій", id: "R-other" }));
+    await saveClientBooking(env.DB, "R-other", CLIENT_1);
+
+    await clickPm("c:ok", w2, alex);
+    expect(lastEdit()).toContain("У вас уже є <b>2</b> активні броні");
+    expect(clientRows()).toHaveLength(1);
+    expect(await getClientSession(env.DB, CLIENT_1)).toBeNull();
+    const { results } = await env.DB.prepare("SELECT status, count(*) AS n FROM client_bookings GROUP BY status ORDER BY status").all();
+    expect(results).toEqual([
+      { status: "active", n: 2 },
+      { status: "cancelled", n: 1 },
+    ]);
+  });
+
+  it("перечитування після запису: рядок зник → клієнту попередження, адмінам сигнал", async () => {
+    const w = await toConfirm();
+    const realFetch = google.fetch;
+    google.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await realFetch(input, init);
+      // Хтось одразу після запису перезаписав рядок: ID у колонці U зник.
+      if (String(input).includes("batchUpdate")) for (let row = 10; row <= 30; row++) google.set(BOOKINGS, row, 20, "");
+      return res;
+    }) as typeof fetch;
+
+    await clickPm("c:ok", w, alex);
+    const edits = calls.filter((c) => c.method === "editMessageText").map((c) => String(c.payload.text));
+    expect(edits.some((t) => t.includes("✅ <b>Бронь записано!</b>") && t.includes("⏳ Перевіряю запис у таблиці…"))).toBe(true);
+    expect(lastEdit()).toContain("Таблиця не підтвердила вашу бронь");
+    expect(lastEdit()).toContain("Адміністратора вже повідомлено");
+    expect(buttons(last("editMessageText"))).toEqual(["c:my", "c:menu"]);
+    expect(adminMsgs()[0]).toContain("🆕 Нова бронь від клієнта");
+    expect(adminMsgs()[1]).toContain("не підтвердилась у таблиці");
+  });
+
+  it("таблиця показала не «✓» у K — клієнту «підтверджено», адмінам попередження", async () => {
+    const w = await toConfirm();
+    google.statusFor = () => "⚠ НАКЛАДКА: ПК вже зайнятий";
+    await clickPm("c:ok", w, alex);
+    expect(lastEdit()).toContain("✅ <b>Бронь підтверджено!</b>");
+    expect(adminMsgs().at(-1)).toContain("таблиця показує «⚠ НАКЛАДКА: ПК вже зайнятий»");
+  });
+
+  it("не встигли перечитати таблицю — «Бронь записано!» без вічного «⏳ перевіряю»", async () => {
+    const w = await toConfirm();
+    budgetMs = 2_000;
+    await clickPm("c:ok", w, alex);
+    expect(lastEdit()).toContain("✅ <b>Бронь записано!</b>");
+    expect(lastEdit()).not.toContain("⏳");
+    expect(buttons(last("editMessageText"))).toEqual(["c:my", "c:menu"]);
+    expect(clientRows()).toHaveLength(1);
+  });
+
+  it("без ADMIN_CHAT_ID: бронь і нагадування клієнту в ЛС працюють, адмінам і в гілку — нічого", async () => {
+    env.ADMIN_CHAT_ID = "";
+    const w = await toConfirm(19);
+    await clickPm("c:ok", w, alex);
+    expect(lastEdit()).toContain("✅ <b>Бронь підтверджено!</b>");
+    expect(calls.some((c) => typeof c.payload.chat_id === "number" && c.payload.chat_id < 0)).toBe(false);
+
+    calls = [];
+    const res = await runCron(env, { api: cronApi(), fetch: google.fetch, now: () => new Date("2026-11-20T17:30:00Z") });
+    expect(res.reminders).toMatchObject({ sent: 1, failed: 0, skipped: expect.stringContaining("ADMIN_CHAT_ID") });
+    const sends = calls.filter((c) => c.method === "sendMessage");
+    expect(sends).toHaveLength(1);
+    expect(sends[0]!.payload.chat_id).toBe(CLIENT_1);
+    expect(sends[0]!.payload.text).toContain("⏰ Нагадуємо: ваша бронь");
   });
 });

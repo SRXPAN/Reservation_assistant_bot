@@ -1,9 +1,8 @@
-// Логіка карток броні і меню: повідомлення → картка → ✅ / ✏️ / ❌ / 🗑, перевірка K, «Бронь кнопками»,
-// списки «Сьогодні / Завтра / Вільні зараз / Пошук», журнал.
+// Адмінська логіка в особистих повідомленнях бота: «Бронь кнопками» → картка → ✅ / ✏️ / ❌ / 🗑, перевірка K,
+// списки «Сьогодні / Завтра / Вільні зараз / Пошук», журнал. Запис броні текстом прибрано (лише ЛС і кнопки).
 // Telegram тут — лише через Api (без Context), щоб ту саму логіку викликав і Cron.
 
 import type { Api } from "grammy";
-import { aiParse, mergeAi, type AiBinding } from "./ai";
 import { isOkStatus, newBookingId, type SheetBooking } from "./bookings";
 import {
   FIELD_PROMPTS,
@@ -28,7 +27,7 @@ import { botVerdictOk, evaluate, hasWarnings, toNewBooking, type Check } from ".
 import { isAdmin, sheetUrl, type Env } from "./config";
 import { LockBusyError } from "./db";
 import { safeError } from "./log";
-import { emptyDraft, normalizeContact, parseBooking, parseDateInput, parsePcsInput, parseTimeInput, type Draft } from "./parse";
+import { emptyDraft, normalizeContact, parseDateInput, parsePcsInput, parseTimeInput, type Draft } from "./parse";
 import {
   BookingMissingError,
   SheetFullError,
@@ -50,7 +49,6 @@ export interface Deps {
   api: Api;
   db: D1Database;
   sheet: SheetCtx;
-  ai?: AiBinding;
   /** Момент (мс), до якого треба встигнути (бюджет waitUntil). */
   deadline: number;
   now?: () => Date;
@@ -198,44 +196,6 @@ async function askField(d: Deps, place: Place, field: string, who: Who, cardId: 
     reply_markup: { force_reply: true, selective: true, input_field_placeholder: meta.placeholder },
   });
   await createPrompt(d.db, { chat_id: place.chat_id, message_id: sent.message_id, card_id: cardId, field, user_id: who.id });
-}
-
-/* ───────────── нове повідомлення ───────────── */
-
-const CORE = ["дата", "ПК", "час початку", "час кінця"];
-
-/** Повідомлення в гілці. Повертає true, якщо це була бронь (показано картку). */
-export async function onBookingText(
-  d: Deps,
-  msg: { chat_id: number; thread_id: number | null; message_id: number; text: string },
-  who: Who,
-): Promise<boolean> {
-  if (!isAdmin(who.id, d.env)) return false;
-  const settings = await loadSettings(d.sheet);
-  const today = zonedNow(tz(d), now(d)).serial;
-  const parsed = parseBooking(msg.text, { today, pcList: settings.pcList });
-  if (!parsed.signals) return false;
-
-  let draft = parsed.draft;
-  let aiUsed = false;
-  if (parsed.missing.some((m) => CORE.includes(m))) {
-    const ai = await aiParse(d.ai, d.db, msg.text, today, settings.pcList);
-    if (ai) ({ draft, used: aiUsed } = mergeAi(draft, ai));
-  }
-
-  const id = newBookingId(now(d).getTime());
-  const preview = ["📝 <b>Нова бронь</b>", ...fieldsBlock(draft, settings), "", "⏳ Перевіряю таблицю…"].join("\n");
-  const sent = await d.api.sendMessage(msg.chat_id, preview, {
-    parse_mode: "HTML",
-    message_thread_id: msg.thread_id ?? undefined,
-    reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
-    link_preview_options: { is_disabled: true },
-  });
-  await createCard(d.db, { id, chat_id: msg.chat_id, thread_id: msg.thread_id, source_message_id: msg.message_id, data: draft, body: "", user_id: who.id, user_name: who.name });
-  await updateCard(d.db, id, { message_id: sent.message_id });
-  await audit(d.db, { user_id: who.id, user_name: who.name, action: "card", card_id: id, details: { text: msg.text, ai: aiUsed, missing: parsed.missing } });
-  await recheckDraft(d, id, draft, settings);
-  return true;
 }
 
 /** Перевірити чернетку по таблиці й показати кнопки. Таблиця не відповіла — помилка і [🔄 Перевірити ще раз]. */
@@ -799,6 +759,9 @@ const ACTION_LABELS: Record<string, string> = {
   no_show: "❌ відмітив «не прийшов»",
   attendance_error: "❗ відмітка не записана",
   client_book: "🎮 клієнт забронював",
+  client_book_error: "❗ помилка запису клієнтської броні",
+  client_verify_error: "❗ клієнтська бронь не підтвердилась",
+  client_verify_mismatch: "❗ таблиця не згодна з клієнтською бронню",
   client_cancel: "🗑 клієнт скасував",
   client_confirm: "👍 клієнт підтвердив",
 };

@@ -1,13 +1,12 @@
 import { Api } from "grammy";
 import type { Update } from "grammy/types";
-import type { AiBinding } from "./ai";
 import { createBot } from "./bot";
 import type { Env } from "./config";
 import { verifyCard, type Deps } from "./flow";
 import { safeError } from "./log";
 import { runReminders, type RunResult } from "./reminders";
 import { loadSettings } from "./sheet";
-import { getBinding, pendingVerifications } from "./store";
+import { getAdminChannel, getBinding, pendingVerifications } from "./store";
 
 const ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member"] as const;
 const SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token";
@@ -15,8 +14,6 @@ const SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token";
 const BACKGROUND_BUDGET_MS = 27_000;
 /** Бюджет одного запуску Cron. */
 const CRON_BUDGET_MS = 50_000;
-
-type FullEnv = Env & { AI?: AiBinding };
 
 /** Секрет приймається лише в заголовку: в адресі він лишився б в історії браузера і в логах. */
 function authorized(request: Request, env: Env): boolean {
@@ -46,7 +43,7 @@ interface Inject {
   now?: () => Date;
 }
 
-function cronDeps(env: FullEnv, deadline: number, inject: Inject): Deps {
+function cronDeps(env: Env, deadline: number, inject: Inject): Deps {
   return {
     env,
     api: inject.api ?? new Api(env.BOT_TOKEN),
@@ -58,7 +55,7 @@ function cronDeps(env: FullEnv, deadline: number, inject: Inject): Deps {
 }
 
 /** Дочитати статус K для записаних броней, які не встигли перевірити одразу. */
-export async function runPendingVerifications(env: FullEnv, deadline: number, inject: Inject = {}): Promise<number> {
+export async function runPendingVerifications(env: Env, deadline: number, inject: Inject = {}): Promise<number> {
   const cards = await pendingVerifications(env.DB);
   if (!cards.length) return 0;
   const deps = cronDeps(env, deadline, inject);
@@ -68,7 +65,7 @@ export async function runPendingVerifications(env: FullEnv, deadline: number, in
 }
 
 /** Усе, що робить Cron кожні 5 хв: нагадування/зведення і дочитування статусів K. */
-export async function runCron(env: FullEnv, inject: Inject = {}): Promise<{ reminders: RunResult; verified: number }> {
+export async function runCron(env: Env, inject: Inject = {}): Promise<{ reminders: RunResult; verified: number }> {
   const deadline = Date.now() + CRON_BUDGET_MS;
   // Нагадування — першими: вони чутливі до часу, а статус K може зачекати.
   const reminders = await runReminders(cronDeps(env, deadline, inject));
@@ -77,7 +74,7 @@ export async function runCron(env: FullEnv, inject: Inject = {}): Promise<{ remi
 }
 
 export default {
-  async fetch(request: Request, env: FullEnv, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (!["/webhook", "/setup", "/status", "/run-check"].includes(url.pathname)) return new Response("Not found", { status: 404 });
     if (!authorized(request, env)) return new Response("Unauthorized", { status: 401 });
@@ -91,7 +88,7 @@ export default {
       const deadline = Date.now() + BACKGROUND_BUDGET_MS;
       ctx.waitUntil(
         (async () => {
-          const bot = createBot(env, { deadline, ai: env.AI });
+          const bot = createBot(env, { deadline });
           if (!env.BOT_INFO) await bot.init();
           await bot.handleUpdate(update);
         })().catch((err) => console.error("Помилка обробки оновлення", safeError(err))),
@@ -102,7 +99,7 @@ export default {
     if (url.pathname === "/setup") {
       const api = new Api(env.BOT_TOKEN);
       await api.setWebhook(`${url.origin}/webhook`, { secret_token: env.WEBHOOK_SECRET, allowed_updates: ALLOWED_UPDATES });
-      await api.setMyCommands([{ command: "start", description: "Прив'язати гілку / показати меню" }]);
+      await api.setMyCommands([{ command: "start", description: "Меню бронювання" }]);
       const me = await api.getMe();
       // Скопіюйте bot_info у BOT_INFO в wrangler.toml, щоб бот не викликав getMe на кожен запит.
       return Response.json({ ok: true, webhook: `${url.origin}/webhook`, bot_info: JSON.stringify(me) });
@@ -111,7 +108,7 @@ export default {
     // Ручний запуск того самого, що робить Cron (без дублів — ті самі ключі).
     if (url.pathname === "/run-check") return Response.json(await runCron(env));
 
-    // Стан: вебхук у Telegram, доступ до таблиці (ключ Google), прив'язка гілки, черга перевірок K.
+    // Стан: вебхук у Telegram, доступ до таблиці (ключ Google), публічна гілка, адмін-чат, черга перевірок K.
     const [telegram, sheet, binding, pending] = await Promise.all([
       new Api(env.BOT_TOKEN)
         .getWebhookInfo()
@@ -128,11 +125,18 @@ export default {
       getBinding(env.DB),
       env.DB.prepare("SELECT count(*) AS n FROM cards WHERE verify_pending = 1").first<{ n: number }>(),
     ]);
-    return Response.json({ telegram, sheet, binding, verify_pending: pending?.n ?? 0, bot_info_cached: Boolean(env.BOT_INFO) });
+    const admin_channel = getAdminChannel(env);
+    // Адмін-чат у тій самій групі, що й публічна гілка, — учасники групи бачили б персональні дані.
+    const admin_channel_warning = !admin_channel
+      ? "ADMIN_CHAT_ID не задано: сповіщення адмінам, нагадування «Прийшов / Не прийшов» і зведення не надсилаються"
+      : binding && binding.chat_id === admin_channel.chat_id
+        ? "ADMIN_CHAT_ID збігається з групою публічної гілки — винесіть адмін-чат в окрему закриту групу"
+        : null;
+    return Response.json({ telegram, sheet, binding, admin_channel, admin_channel_warning, verify_pending: pending?.n ?? 0, bot_info_cached: Boolean(env.BOT_INFO) });
   },
 
   // Кожні 5 хв: нагадування за 30 хв, зведення в годину відкриття, дочитування статусів K.
-  async scheduled(_controller: ScheduledController, env: FullEnv, ctx: ExecutionContext): Promise<void> {
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       runCron(env)
         .then((r) => {

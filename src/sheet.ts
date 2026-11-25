@@ -326,7 +326,8 @@ export async function placeBooking(ctx: SheetCtx, booking: NewBooking, id: strin
 
 /**
  * Атомарний запис клієнтської броні під замком D1:
- * перечитує свіжу таблицю, перевіряє години й накладки, і лише тоді записує у вільні рядки.
+ * перечитує свіжу таблицю, виконує `beforeWrite` (напр. ліміт броней клієнта), перевіряє години й накладки,
+ * і лише тоді записує у вільні рядки. Будь-яка помилка до запису — таблицю не змінено.
  */
 export async function placeClientBooking(
   ctx: SheetCtx,
@@ -335,6 +336,7 @@ export async function placeClientBooking(
   pcList: number[],
   schedule: DaySchedule[],
   zones: Record<number, string> = {},
+  opts: { beforeWrite?: (fresh: SheetBooking[]) => Promise<void> } = {},
 ): Promise<number[]> {
   const runs = splitIntoRuns(booking.pcs, pcList);
   if (!runs.length) throw new Error("Жодного ПК зі списку «Налаштування» не вибрано");
@@ -342,6 +344,7 @@ export async function placeClientBooking(
   return withLock(ctx.db, WRITE_LOCK, async () => {
     const [raw] = await batchGet(ctx, [range(BOOKINGS, `A${FIRST_ROW}:U${LAST_ROW}`)]);
     const freshBookings = parseBookingRows(raw ?? []);
+    await opts.beforeWrite?.(freshBookings);
     const { start, end } = bookingInterval(booking.date, booking.from, booking.to);
     if (!isWithinHours(schedule, booking.date, start, end)) throw new BookingOutOfHoursError();
     const conflicts = findConflicts({ pcs: booking.pcs, start, end }, freshBookings);

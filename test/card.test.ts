@@ -1,7 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { mergeAi, validateAiAnswer } from "../src/ai";
 import { checkBlock, durationLabel, fieldsBlock, pcsLabel } from "../src/card";
 import { evaluate } from "../src/check";
 import { parseSchedule } from "../src/hours";
@@ -14,28 +13,6 @@ const TODAY = dateToSerial(2026, 11, 19);
 const FRI = TODAY + 1;
 const schedule = parseSchedule(CLUB_HOURS_ROWS);
 const settings = { pcList: PC_LIST, zones: { 18: "Stream", 12: "Regular" } as Record<number, string>, schedule };
-
-describe("відповідь Workers AI перевіряється за схемою", () => {
-  it("коректна відповідь (рядком або об'єктом)", () => {
-    const ok = { date: "2026-11-20", pcs: [12, 13], from: "19:00", to: "02:00", name: "Vova", contact: "tg", note: null };
-    expect(validateAiAnswer(JSON.stringify(ok), TODAY, PC_LIST)).toEqual({ date: FRI, pcs: [12, 13], from: 1140, to: 120, name: "Vova", contact: "tg" });
-    expect(validateAiAnswer(ok, TODAY, PC_LIST)).toMatchObject({ pcs: [12, 13] });
-  });
-  it("відкидає вигадане й зіпсоване", () => {
-    expect(validateAiAnswer("не json", TODAY, PC_LIST)).toBeNull();
-    expect(validateAiAnswer([1, 2], TODAY, PC_LIST)).toBeNull();
-    const bad = validateAiAnswer({ date: "2026-02-30", pcs: [12, 99], from: "25:00", to: "7pm", name: "", contact: 5 }, TODAY, PC_LIST);
-    expect(bad).toBeNull();
-    expect(validateAiAnswer({ date: "2030-01-01", pcs: [] }, TODAY, PC_LIST)).toBeNull(); // занадто далеко
-  });
-  it("заповнює лише порожні поля", () => {
-    const d = { ...emptyDraft(), date: FRI, name: "Олег" };
-    const { draft, used } = mergeAi(d, { date: FRI + 5, pcs: [3], name: "Інший" });
-    expect(used).toBe(true);
-    expect(draft).toMatchObject({ date: FRI, pcs: [3], name: "Олег" });
-    expect(draft.hints.at(-1)).toMatch(/ШІ/);
-  });
-});
 
 describe("текст картки", () => {
   it("ПК: діапазон, несуміжні, змішані", () => {
