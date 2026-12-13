@@ -54,7 +54,8 @@ import type { CallbackResult, Deps } from "./flow";
 import { windowOf } from "./hours";
 import { storedLang, tr, type Lang } from "./i18n";
 import { safeError } from "./log";
-import { withAttendance } from "./notify";
+import { withAttendance, type AttendanceMark } from "./notify";
+import { sendClientWaitingReminder, type AttendanceStatus } from "./reminders";
 import {
   BookingConflictError,
   BookingMissingError,
@@ -91,7 +92,7 @@ import {
   type ClubContactField,
 } from "./store";
 import { MIN_PER_DAY, dateToSerial, formatHHMM, nowAbs, serialToDate, weekdayIndex, zonedNow } from "./time";
-import { businessDay, countLabel, freeNowView, statusMark, toEntries, type Entry } from "./views";
+import { businessDay, countLabel, statusMark, toEntries, type Entry } from "./views";
 
 type Answer = (r: CallbackResult) => Promise<void>;
 
@@ -166,7 +167,7 @@ export function adminHomeText(): string {
 export function adminHomeKeyboard(owner: boolean, sheetId: string): Keyboard {
   return kb(
     [btn("📅 Сьогодні", "ap:today"), btn("📅 Завтра", "ap:tomorrow"), btn("📆 Інша дата", "ap:cal")],
-    [btn("🟢 Вільні ПК зараз", "ap:free"), btn("🔎 Знайти бронь", "ap:find"), btn("➕ Нова бронь", "ap:new")],
+    [btn("🔎 Знайти бронь", "ap:find"), btn("➕ Нова бронь", "ap:new")],
     [btn("🚫 Заблокувати ПК/час", "ap:blk"), btn("🔧 Статус ПК", "ap:pcs")],
     [btn("⚙️ Контакти клубу", "ap:cfg"), { text: "📄 Таблиця", url: sheetUrl(sheetId) }, btn("ℹ️ Як це працює", "ap:help")],
     owner ? [btn("👥 Адміни", "ap:adm"), btn("✅ Перевірка налаштувань", "ap:health")] : [],
@@ -185,13 +186,12 @@ export async function sendAdminHome(d: Deps, user: PanelUser) {
 
 export const HELP_TEXT = [
   "ℹ️ <b>Як це працює</b>",
-  "• Клієнти бронюють самі в особистих повідомленнях з ботом. Нова бронь одразу з'являється в таблиці й в адмін-чаті.",
-  "• «📅 Сьогодні / Завтра / Інша дата» — броні на день. Натисніть бронь, щоб змінити, скасувати чи відмітити прихід.",
-  "• «🔎 Знайти бронь» — пошук за ім'ям або частиною телефону.",
-  "• «➕ Нова бронь» — для клієнта, який прийшов чи подзвонив: дата → зона → ПК → час → ім'я → контакт.",
-  "• «🚫 Заблокувати ПК/час» — закрити ПК на ремонт чи захід: клієнти не зможуть їх забронювати.",
-  "• Якщо ви скасували чи змінили бронь клієнта — бот сам напише йому.",
-  "• За 30 хв до броні в адмін-чат приходить нагадування з кнопками «Прийшов / Не прийшов».",
+  "• Клієнти бронюють і переносять час самі в особистих повідомленнях з ботом.",
+  "• «📅 Сьогодні / Завтра / Інша дата» та «🔎 Знайти бронь» — перегляд, зміна, скасування, «Прийшов / Очікуємо / Не прийшов».",
+  "• Кнопка «⏳ Очікуємо» в картці або нагадуванні надсилає клієнту нагадування з кнопкою підтвердження.",
+  "• «➕ Нова бронь» і «🚫 Заблокувати ПК/час» — ручне створення броні чи тимчасове закриття ПК.",
+  "• «🔧 Статус ПК» — вимкнути зламаний ПК; «⚙️ Контакти клубу» (/settings) — змінити адресу, карту, телефон і контакт адміна.",
+  "• Власник додає й видаляє адміністраторів прямо в «👥 Адміни» без змін у коді.",
   "• Таблицю можна правити й вручну — бот завжди читає її свіжою.",
 ].join("\n");
 
@@ -247,7 +247,7 @@ const KIND_TEXT: Record<EntryKind, string> = {
   manual: "вручну в таблиці",
 };
 
-const attendanceOf = (note: string): string | null => /(✅ прийшов|❌ не прийшов) \([^)]*\)/u.exec(note)?.[0] ?? null;
+const attendanceOf = (note: string): string | null => /(✅ прийшов|⏳ очікуємо|❌ не прийшов) \([^)]*\)/u.exec(note)?.[0] ?? null;
 
 /** Дані кнопки, що відкриває бронь: за ID, а ручний рядок — за номером і відбитком. */
 function openData(e: Entry, raw: SheetBooking[]): string {
@@ -337,7 +337,7 @@ function cardKeyboard(e: CardData, kind: EntryKind, s: Settings): Keyboard {
   }
   return kb(
     [btn("✏️ Змінити", `ap:e:${e.id}`), btn("🗑 Скасувати бронь", `ap:c:${e.id}`)],
-    [btn("✅ Прийшов", `ap:y:${e.id}`), btn("❌ Не прийшов", `ap:n:${e.id}`)],
+    [btn("✅ Прийшов", `ap:y:${e.id}`), btn("⏳ Очікуємо", `ap:w:${e.id}`), btn("❌ Не прийшов", `ap:n:${e.id}`)],
     [btn("⬅️ До списку дня", `ap:day:${day}`), HOME],
   );
 }
@@ -660,16 +660,37 @@ async function doCancel(c: Ctx, id: string) {
   await show(c, `${title}\n${cardText(e, kind, s).split("\n").slice(1, 6).join("\n")}`, back);
 }
 
-async function markAttendance(c: Ctx, id: string, came: boolean) {
+async function markAttendance(c: Ctx, id: string, status: AttendanceStatus) {
   const got = await loadEntry(c, id);
   if (!got) return;
   const { e, snap } = got;
   const z = zonedNow(tz(c.d), now(c.d));
   const at = formatHHMM(z.minutes);
-  const rows = await updateNotes(c.d.sheet, (bs) => bs.filter((b) => b.botId === id), (note) => withAttendance(note, came, c.user.name, at));
+  const markArg: AttendanceMark = status === "waiting" ? "waiting" : status === "came";
+  const rows = await updateNotes(c.d.sheet, (bs) => bs.filter((b) => b.botId === id), (note) => withAttendance(note, markArg, c.user.name, at));
   if (!rows.length) return void (await show(c, GONE_TEXT, kb([HOME])));
-  await audit(c.d.db, { user_id: c.user.id, user_name: c.user.name, action: came ? "came" : "no_show", card_id: id, details: { rows } });
-  await renderCard(c, { ...e, note: withAttendance(e.note, came, c.user.name, at) }, snap.settings, came ? "✅ Відмічено: прийшов." : "❌ Відмічено: не прийшов.");
+  let waitNotify: Awaited<ReturnType<typeof sendClientWaitingReminder>> | null = null;
+  if (status === "waiting") {
+    waitNotify = await sendClientWaitingReminder(c.d, id, e, snap.settings.pcList);
+  }
+  await audit(c.d.db, {
+    user_id: c.user.id,
+    user_name: c.user.name,
+    action: status,
+    card_id: id,
+    details: { rows, ...(waitNotify ? { waitNotify } : {}) },
+  });
+  const banner =
+    status === "came"
+      ? "✅ Відмічено: прийшов."
+      : status === "no_show"
+        ? "❌ Відмічено: не прийшов."
+        : waitNotify === "sent"
+          ? "⏳ Відмічено: очікуємо. Клієнту надіслано нагадування в ЛС."
+          : waitNotify === "failed"
+            ? "⏳ Відмічено: очікуємо (не вдалося написати клієнту)."
+            : "⏳ Відмічено: очікуємо (бронь без Telegram клієнта).";
+  await renderCard(c, { ...e, note: withAttendance(e.note, markArg, c.user.name, at) }, snap.settings, banner);
 }
 
 /** Ручний рядок без ID: дати йому ID і відкрити картку. */
@@ -1472,14 +1493,6 @@ async function friendlyError(c: Ctx, err: unknown, retry: string | null) {
   await show(c, text, kb(retry ? [btn("🔄 Ще раз", retry)] : [], [HOME])).catch(() => {});
 }
 
-/** 🟢 Вільні ПК зараз + 🔧 Статус ПК (ремонт / недоступні). */
-async function showFreeNow(c: Ctx) {
-  const [snap, disabled] = await Promise.all([readSnapshot(c.d.sheet), getDisabledPcSet(c.d.db)]);
-  const entries = toEntries(snap.bookings, snap.settings.pcList);
-  const text = freeNowView(entries, snap.settings, nowMin(c.d), disabled);
-  await show(c, text, kb([btn("🔄 Оновити", "ap:free"), btn("🔧 Статус ПК", "ap:pcs")], [HOME]));
-}
-
 async function showPcStatus(c: Ctx, notice = "") {
   const [s, disabled] = await Promise.all([loadSettings(c.d.sheet), getDisabledPcSet(c.d.db)]);
   const disabledList = s.pcList.filter((pc) => disabled.has(pc));
@@ -1612,7 +1625,7 @@ async function updateClubContactField(c: Ctx, field: ClubContactField, raw: stri
 }
 
 /** Дії, які безпечно повторити кнопкою «🔄 Ще раз» (без подвійного запису чи подвійного повідомлення клієнту). */
-const RETRYABLE = /^ap:(home|today|tomorrow|free|pcs|cfg|day:|cal|b:|e:|ed:|edc:|et:|ett:|ep:|help|health|adm$)/;
+const RETRYABLE = /^ap:(home|today|tomorrow|pcs|cfg|day:|cal|b:|e:|ed:|edc:|et:|ett:|ep:|help|health|adm$)/;
 
 /** Кнопки адмін-панелі (ap:*, aw:*, ape:*, ad:*). Викликати лише для адміна (isAdminAsync) і лише в ЛС. */
 export async function onAdminCallback(d: Deps, q: { data: string; chat_id: number; message_id: number }, user: PanelUser, answer: Answer): Promise<void> {
@@ -1660,9 +1673,6 @@ async function route(c: Ctx, data: string, messageId: number): Promise<unknown> 
       const today = businessDay(s.schedule, nowMin(d));
       return await showDay(c, act === "today" ? today : today + 1);
     }
-    case "free":
-      await answer({ toast: "Дивлюся в таблицю…" });
-      return await showFreeNow(c);
     case "pcs":
       await answer({});
       return await showPcStatus(c);
@@ -1754,9 +1764,10 @@ async function route(c: Ctx, data: string, messageId: number): Promise<unknown> 
       await answer({ toast: "Скасовую…" });
       return await doCancel(c, arg);
     case "y":
+    case "w":
     case "n":
-      await answer({ toast: "Записую в таблицю…" });
-      return await markAttendance(c, arg, act === "y");
+      await answer({ toast: act === "w" ? "Надсилаю клієнту…" : "Записую в таблицю…" });
+      return await markAttendance(c, arg, act === "y" ? "came" : act === "w" ? "waiting" : "no_show");
     default:
       return await answer({});
   }

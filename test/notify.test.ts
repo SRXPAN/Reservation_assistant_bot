@@ -132,7 +132,9 @@ describe("відмітка в примітці", () => {
     expect(withAttendance("", true, "Сеня", "18:55")).toBe("✅ прийшов (Сеня 18:55)");
     const once = withAttendance("день народження", true, "Сеня", "18:55");
     expect(once).toBe("день народження · ✅ прийшов (Сеня 18:55)");
-    expect(withAttendance(once, false, "Оля", "19:20")).toBe("день народження · ❌ не прийшов (Оля 19:20)");
+    const wait = withAttendance(once, "waiting", "Сеня", "19:05");
+    expect(wait).toBe("день народження · ⏳ очікуємо (Сеня 19:05)");
+    expect(withAttendance(wait, false, "Оля", "19:20")).toBe("день народження · ❌ не прийшов (Оля 19:20)");
   });
 });
 

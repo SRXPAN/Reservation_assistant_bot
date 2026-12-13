@@ -74,6 +74,7 @@ const ACTION_LABELS: Record<string, string> = {
   admin_invite: "🔗 створив запрошення в адміни",
   admin_invite_declined: "👥 відхилив запит в адміни",
   came: "✅ відмітив «прийшов»",
+  waiting: "⏳ відмітив «очікуємо» і нагадав",
   no_show: "❌ відмітив «не прийшов»",
   attendance_error: "❗ відмітка не записана",
   // Клієнти.

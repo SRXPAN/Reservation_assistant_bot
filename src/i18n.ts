@@ -218,6 +218,8 @@ const uk = {
   remGone: "Броні в таблиці вже немає.",
   remFailed: "Не вдалося оновити. Спробуйте трохи пізніше.",
   remConfirmed: (at: string) => `👍 Підтверджено о ${at}! Чекаємо на вас.`,
+  remWaiting: (pcs: string, from: string, to: string) =>
+    `⏳ <b>Ми чекаємо на вас у клубі!</b>\n\nВаша бронь ${pcs} (${from}–${to}) активна. Підтвердіть, будь ласка, чи будете ви, або скасуйте бронь:`,
 
   // Від адміністратора
   changedByAdmin: "ℹ️ <b>Адміністратор змінив вашу бронь.</b> Нові дані:",
@@ -396,6 +398,8 @@ const pl: Dict = {
   remGone: "Tej rezerwacji już nie ma.",
   remFailed: "Nie udało się zaktualizować. Spróbuj trochę później.",
   remConfirmed: (at) => `👍 Potwierdzono o ${at}! Czekamy na Ciebie.`,
+  remWaiting: (pcs, from, to) =>
+    `⏳ <b>Czekamy na Ciebie w klubie!</b>\n\nTwoja rezerwacja ${pcs} (${from}–${to}) jest aktywna. Potwierdź, czy będziesz, albo anuluj rezerwację:`,
 
   changedByAdmin: "ℹ️ <b>Administrator zmienił Twoją rezerwację.</b> Nowe dane:",
   adminChangedDetail: (field, from, to) =>
@@ -568,6 +572,8 @@ const en: Dict = {
   remGone: "This booking no longer exists.",
   remFailed: "Couldn't update. Please try again a bit later.",
   remConfirmed: (at) => `👍 Confirmed at ${at}! See you soon.`,
+  remWaiting: (pcs, from, to) =>
+    `⏳ <b>We're waiting for you at the club!</b>\n\nYour booking ${pcs} (${from}–${to}) is active. Please confirm if you're coming or cancel the booking:`,
 
   changedByAdmin: "ℹ️ <b>The club staff changed your booking.</b> New details:",
   adminChangedDetail: (field, from, to) =>
@@ -742,6 +748,8 @@ const ru: Dict = {
   remGone: "Этой брони уже нет.",
   remFailed: "Не удалось обновить. Попробуйте чуть позже.",
   remConfirmed: (at) => `👍 Подтверждено в ${at}! Ждём вас.`,
+  remWaiting: (pcs, from, to) =>
+    `⏳ <b>Мы ждём вас в клубе!</b>\n\nВаша бронь ${pcs} (${from}–${to}) активна. Подтвердите, пожалуйста, придёте ли вы, или отмените бронь:`,
 
   changedByAdmin: "ℹ️ <b>Администратор изменил вашу бронь.</b> Новые данные:",
   adminChangedDetail: (field, from, to) =>

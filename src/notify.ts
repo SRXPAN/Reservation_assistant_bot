@@ -78,15 +78,18 @@ export function reminderText(a: Extract<Action, { kind: "reminder" }>, pcList: n
   return `${head}: ${pcsLabel(e.pcs, pcList)} — ${who}${e.note ? `\n📝 ${esc(e.note)}` : ""}`;
 }
 
-/* ───────────── відмітка «прийшов / не прийшов» у примітці ───────────── */
+/* ───────────── відмітка «прийшов / очікуємо / не прийшов» у примітці ───────────── */
 
-const MARK_RX = /\s*(?:·\s*)?(?:✅ прийшов|❌ не прийшов) \([^)]*\)/gu;
+export type AttendanceMark = boolean | "waiting";
+
+const MARK_RX = /\s*(?:·\s*)?(?:✅ прийшов|⏳ очікуємо|❌ не прийшов) \([^)]*\)/gu;
 
 /** Примітка з новою відміткою (попередня відмітка замінюється, решта тексту зберігається). */
-export function withAttendance(note: string, came: boolean, by: string, at: string): string {
+export function withAttendance(note: string, mark: AttendanceMark, by: string, at: string): string {
   const clean = note.replace(MARK_RX, "").trim();
-  const mark = `${came ? "✅ прийшов" : "❌ не прийшов"} (${by} ${at})`;
-  return clean ? `${clean} · ${mark}` : mark;
+  const label = mark === "waiting" ? "⏳ очікуємо" : mark ? "✅ прийшов" : "❌ не прийшов";
+  const text = `${label} (${by} ${at})`;
+  return clean ? `${clean} · ${text}` : text;
 }
 
 /* ───────────── клієнтські нагадування за 30 хв ───────────── */

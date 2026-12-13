@@ -314,7 +314,8 @@ export function createBot(env: Env, opts: BotOptions): Bot {
 
     if (data.startsWith("a:")) {
       const [act, id] = data.slice(2).split("|");
-      await onAttendance(deps, { came: act === "y", reminderId: Number(id), chat_id: msg.chat.id, message_id: msg.message_id }, { id: ctx.from.id, name: displayName(ctx.from) }, answer);
+      const status = act === "y" ? "came" : act === "w" ? "waiting" : "no_show";
+      await onAttendance(deps, { status, reminderId: Number(id), chat_id: msg.chat.id, message_id: msg.message_id }, { id: ctx.from.id, name: displayName(ctx.from) }, answer);
     } else if (/^(ap|aw|ape|ad):/.test(data)) {
       await onAdminCallback(deps, q, panelUser(ctx), answer);
     } else if (LEGACY_BUTTON.test(data)) {

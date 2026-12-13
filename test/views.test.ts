@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseBookingRows, toPublicBusySlots } from "../src/bookings";
 import { parseSchedule } from "../src/hours";
 import { dateToSerial } from "../src/time";
-import { businessDay, countLabel, dayView, freeNowView, publicAvailabilityView, statusMark, toEntries } from "../src/views";
+import { businessDay, countLabel, dayView, publicAvailabilityView, statusMark, toEntries } from "../src/views";
 import { CLUB_HOURS_ROWS, PC_LIST, sheetRow } from "./helpers";
 
 const schedule = parseSchedule(CLUB_HOURS_ROWS);
@@ -106,15 +106,5 @@ describe("Публічна доступність без PII", () => {
     const text = publicAvailabilityView(busy, { ...s, zones }, at(FRI, 18, 30), "uk", new Set([1, 2, 19]));
     expect(text).toContain("<b>Regular:</b> вільно 19 з 25 ПК");
     expect(text).toContain("<b>Stream:</b> вільно 0 з 1 ПК");
-  });
-
-  it("freeNowView для адміна показує конкретні вільні ПК, до котрої вони вільні, і вимкнені ПК", () => {
-    const text = freeNowView(entries, { ...s, zones }, at(FRI, 17, 30), new Set([18, 25]));
-    expect(text).toContain("🟢 <b>Вільні ПК зараз · 17:30</b>");
-    expect(text).toContain("14 (до 18:00)");
-    expect(text).toContain("1 (до закриття)");
-    expect(text).toContain("⚠️ Вимкнено (недоступні): ПК 18, 25");
-    expect(text).not.toContain("18 (");
-    expect(freeNowView(entries, { ...s, zones }, at(SAT, 8))).toBe("🔒 <b>Клуб зараз зачинений.</b> Відкриття: сб 21.11 о 12:00.");
   });
 });

@@ -160,10 +160,10 @@ describe("адмін-панель: меню, списки дня, картка �
     await dm("/admin");
     const menu = last("sendMessage");
     expect(menu.payload.text).toContain("Адмін-панель");
-    expect(buttons(menu)).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:free", "ap:find", "ap:new", "ap:blk", "ap:pcs", "ap:cfg", SHEET_URL, "ap:help"]);
+    expect(buttons(menu)).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:find", "ap:new", "ap:blk", "ap:pcs", "ap:cfg", SHEET_URL, "ap:help"]);
 
     await dm("/admin", { from: OWNER });
-    expect(buttons(last("sendMessage"))).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:free", "ap:find", "ap:new", "ap:blk", "ap:pcs", "ap:cfg", SHEET_URL, "ap:help", "ap:adm", "ap:health"]);
+    expect(buttons(last("sendMessage"))).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:find", "ap:new", "ap:blk", "ap:pcs", "ap:cfg", SHEET_URL, "ap:help", "ap:adm", "ap:health"]);
 
     await dm("/start");
     expect(buttons(last("sendMessage"))).toContain("ap:home");
@@ -192,7 +192,7 @@ describe("адмін-панель: меню, списки дня, картка �
     for (const part of ["📅 Пт 20.11.2026", "🕒 21:00 – 23:00 · 2 год", "💻 ПК 5 · Regular", "👤 Олег", "📞 tg", "🧾 Створено: вручну в таблиці", "🚶 Прихід: ще не відмічено"]) {
       expect(card).toContain(part);
     }
-    expect(buttons()).toEqual([`ap:e:${OLEG}`, `ap:c:${OLEG}`, `ap:y:${OLEG}`, `ap:n:${OLEG}`, `ap:day:${FRI}`, "ap:home"]);
+    expect(buttons()).toEqual([`ap:e:${OLEG}`, `ap:c:${OLEG}`, `ap:y:${OLEG}`, `ap:w:${OLEG}`, `ap:n:${OLEG}`, `ap:day:${FRI}`, "ap:home"]);
   });
 
   it("ручна бронь без ID: відкриття дає їй ID у колонці U (за відбитком, навіть якщо рядок пересунули)", async () => {
@@ -665,15 +665,16 @@ describe("сповіщення в адмін-чаті з кнопкою «Від
 });
 
 describe("вільні ПК зараз, вимкнені ПК і контакти при скасуванні", () => {
-  it("🟢 Вільні ПК зараз показує вільні ПК зараз і приховані вимкнені ПК", async () => {
-    google.setRow(BOOKINGS, 15, sheetRow({ date: THU, b: 5, from: "18:00", to: "20:00", name: "Тест" }));
-    await click("ap:pct:29");
-    await click("ap:free");
-    expect(screenText()).toContain("🟢 <b>Вільні ПК зараз · 16:00</b> (28 з 28)");
-    expect(screenText()).toContain("<b>Regular</b>");
-    expect(screenText()).toContain("5 (до 18:00)");
-    expect(screenText()).toContain("⚠️ Вимкнено (недоступні): ПК 29");
-    expect(buttons()).toEqual(["ap:free", "ap:pcs", "ap:home"]);
+  it("⏳ Очікуємо з картки броні клієнта — пише примітку, нагадує клієнту в ЛС і логує", async () => {
+    await clientBooking(12, "R-wait-1", { date: FRI, b: 3, from: "19:00", to: "21:00", name: "Марія" });
+    await click("ap:w:R-wait-1");
+    expect(google.get(BOOKINGS, 12, 7)).toBe("⏳ очікуємо (Сеня 16:00)");
+    expect(screenText()).toContain("⏳ Відмічено: очікуємо. Клієнту надіслано нагадування в ЛС.");
+    expect(screenText()).toContain("🚶 Прихід: ⏳ очікуємо (Сеня 16:00)");
+    const msg = sentTo(CLIENT).at(-1)!;
+    expect(msg.payload.text).toContain("Ми чекаємо на вас у клубі");
+    expect(buttons(msg)).toEqual(["c:rem:ok:R-wait-1", "c:rem:can:R-wait-1"]);
+    expect((await recentAudit(env.DB)).some((a) => a.action === "waiting")).toBe(true);
   });
 
   it("🔧 Статус ПК: вимкнення ПК з активною бронню дає попередження та виключає ПК з нової броні/редагування", async () => {

@@ -1,7 +1,7 @@
 // Виконання плану нагадувань (Cron) і кнопки [✅ Прийшов] [❌ Не прийшов].
 
-import { complete } from "./bookings";
-import { esc } from "./card";
+import { bookingFromRows, bookingInterval, complete, type SheetBooking } from "./bookings";
+import { esc, pcsLabel } from "./card";
 import { isAdminAsync } from "./admins";
 import { deepLink, type Env } from "./config";
 import type { Deps, Who } from "./flow";
@@ -15,27 +15,57 @@ import {
   withAttendance,
   withClientConfirm,
   type Action,
+  type AttendanceMark,
 } from "./notify";
-import { readSnapshot, updateNotes } from "./sheet";
-import { audit, getAdminChannel, getAuthorizedClientBooking, listActiveClientBookingOwners } from "./store";
-import { formatHHMM, nowAbs, serialToDate, zonedNow } from "./time";
+import { loadSettings, readSnapshot, updateNotes } from "./sheet";
+import { audit, getActiveClientBookingById, getAdminChannel, getAuthorizedClientBooking, listActiveClientBookingOwners } from "./store";
+import { MIN_PER_DAY, formatHHMM, nowAbs, serialToDate, zonedNow } from "./time";
 import { dayView, toEntries } from "./views";
 
 /** Ключі, старші за це, нікому не потрібні (броні вже минули). */
 const KEEP_DAYS = 14;
 
-/** [✅ Прийшов] [❌ Не прийшов] + для броні з ID — «Відкрити бронь» в адмін-панелі (ЛС). */
+/** [✅ Прийшов] [⏳ Очікуємо] [❌ Не прийшов] + для броні з ID — «Відкрити бронь» в адмін-панелі (ЛС). */
 function attendanceKeyboard(id: number, env: Env, bookingId: string | null) {
   const open = bookingId ? deepLink(env, `bk_${bookingId}`) : null;
   return {
     inline_keyboard: [
       [
         { text: "✅ Прийшов", callback_data: `a:y|${id}` },
+        { text: "⏳ Очікуємо", callback_data: `a:w|${id}` },
         { text: "❌ Не прийшов", callback_data: `a:n|${id}` },
       ],
       ...(open ? [[{ text: "🔎 Відкрити бронь", url: open }]] : []),
     ],
   };
+}
+
+export type WaitingNotifyResult = "sent" | "no_client" | "failed";
+
+/** Надіслати клієнту в ЛС нагадування «Ми чекаємо на вас у клубі!» з кнопками підтвердження/скасування. */
+export async function sendClientWaitingReminder(
+  d: Deps,
+  bookingId: string,
+  span: { pcs: number[]; start: number; end: number },
+  pcList: number[],
+): Promise<WaitingNotifyResult> {
+  const owner = await getActiveClientBookingById(d.db, bookingId);
+  if (!owner) return "no_client";
+  const lang = await storedLang(d.db, owner.client_tg_id);
+  const t = tr(lang);
+  const endStr = span.end % MIN_PER_DAY === 0 ? "24:00" : formatHHMM(span.end);
+  const text = t.remWaiting(pcsLabel(span.pcs, pcList, lang), formatHHMM(span.start), endStr);
+  return await d.api
+    .sendMessage(owner.client_tg_id, text, {
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true },
+      reply_markup: clientReminderKeyboard(bookingId, lang),
+    })
+    .then(() => "sent" as const)
+    .catch((err) => {
+      console.error("Нагадування «Очікуємо» не надіслано клієнту", bookingId, safeError(err));
+      return "failed" as const;
+    });
 }
 
 /** Застовпити ключ до відправки: true — ми перші (дублів не буде навіть при двох запусках Cron одночасно). */
@@ -168,49 +198,71 @@ interface ReminderRow {
   message_id: number | null;
 }
 
-/** [✅ Прийшов] / [❌ Не прийшов]: дописати відмітку в примітку броні і в повідомлення. */
+export type AttendanceStatus = "came" | "waiting" | "no_show";
+
+/** [✅ Прийшов] / [⏳ Очікуємо] / [❌ Не прийшов]: дописати відмітку в примітку броні і в повідомлення. */
 export async function onAttendance(
   d: Deps,
-  q: { came: boolean; reminderId: number; chat_id: number; message_id: number },
+  q: { status: AttendanceStatus; reminderId: number; chat_id: number; message_id: number },
   who: Who,
   answer: (r: { toast?: string; alert?: boolean }) => Promise<void>,
 ): Promise<void> {
   if (!(await isAdminAsync(d.db, who.id, d.env))) return answer({ toast: "Немає доступу." });
   const r = await d.db.prepare("SELECT * FROM sent_reminders WHERE id = ?1").bind(q.reminderId).first<ReminderRow>();
   if (!r || r.chat_id !== q.chat_id || r.message_id !== q.message_id) return answer({ toast: "Нагадування застаріло" });
-  await answer({ toast: "Записую в таблицю…" });
+  await answer({ toast: q.status === "waiting" ? "Надсилаю клієнту…" : "Записую в таблицю…" });
 
   const z = zonedNow(d.env.TZ || "Europe/Warsaw", d.now ? d.now() : new Date());
   const { d: day, m } = serialToDate(z.serial);
   const at = `${formatHHMM(z.minutes)}`;
   const stamp = `${String(day).padStart(2, "0")}.${String(m).padStart(2, "0")} ${at}`;
   const target = r.target ? (JSON.parse(r.target) as { date: number; start: number; lo: number; hi: number; name: string }) : null;
+  const markArg: AttendanceMark = q.status === "waiting" ? "waiting" : q.status === "came";
 
+  let matched: SheetBooking[] = [];
   let rows: number[] = [];
   let error: string | null = null;
   try {
     rows = await updateNotes(
       d.sheet,
-      (bookings) =>
-        bookings.filter((b) => {
+      (bookings) => {
+        matched = bookings.filter((b) => {
           if (r.booking_id) return b.botId === r.booking_id;
           const c = complete(b);
           return !!c && !!target && c.start === target.start && c.lo === target.lo && c.hi === target.hi && c.name === target.name;
-        }),
-      (note) => withAttendance(note, q.came, who.name, at),
+        });
+        return matched;
+      },
+      (note) => withAttendance(note, markArg, who.name, at),
     );
     if (!rows.length) error = "Броні в таблиці вже немає — відмітку не записано";
   } catch (err) {
     error = `Не вдалося записати відмітку: ${err instanceof Error ? err.message : String(err)}`;
   }
 
+  let waitNotify: WaitingNotifyResult | null = null;
   if (!error) {
     await d.db
       .prepare("UPDATE sent_reminders SET attendance = ?2, marked_by = ?3, marked_at = ?4 WHERE id = ?1")
-      .bind(r.id, q.came ? "came" : "no_show", who.name, stamp)
+      .bind(r.id, q.status === "waiting" ? null : q.status, who.name, stamp)
       .run();
+    if (q.status === "waiting" && r.booking_id) {
+      const s = await loadSettings(d.sheet);
+      const parsed = bookingFromRows(matched, s.pcList);
+      const iv = parsed ? bookingInterval(parsed.date, parsed.from, parsed.to) : null;
+      waitNotify = parsed && iv ? await sendClientWaitingReminder(d, r.booking_id, { pcs: parsed.pcs, start: iv.start, end: iv.end }, s.pcList) : "no_client";
+    }
   }
-  const status = error ? `❗ ${esc(error)}` : `${q.came ? "✅ Прийшов" : "❌ Не прийшов"} — відмітив ${esc(who.name)}, ${stamp}`;
+  const waitSuffix =
+    waitNotify === "sent"
+      ? " · клієнту надіслано нагадування"
+      : waitNotify === "failed"
+        ? " · не вдалося написати клієнту"
+        : q.status === "waiting"
+          ? " · клієнт не через бот"
+          : "";
+  const label = q.status === "came" ? "✅ Прийшов" : q.status === "no_show" ? "❌ Не прийшов" : "⏳ Очікуємо";
+  const status = error ? `❗ ${esc(error)}` : `${label} — відмітив ${esc(who.name)}, ${stamp}${waitSuffix}`;
   await d.api
     .editMessageText(q.chat_id, q.message_id, `${r.text ?? ""}\n\n${status}`, {
       parse_mode: "HTML",
@@ -223,9 +275,9 @@ export async function onAttendance(
   await audit(d.db, {
     user_id: who.id,
     user_name: who.name,
-    action: error ? "attendance_error" : q.came ? "came" : "no_show",
+    action: error ? "attendance_error" : q.status,
     card_id: r.booking_id,
-    details: error ?? { rows },
+    details: error ?? { rows, ...(waitNotify ? { waitNotify } : {}) },
   });
 }
 

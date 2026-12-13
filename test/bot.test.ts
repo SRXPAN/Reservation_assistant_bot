@@ -352,7 +352,7 @@ describe("закритий адмін-чат: нагадування і звед
     expect(summary!.payload.text).toContain("📅 <b>Сьогодні · пт 20.11</b> (12:00–06:00) — 1 бронювання");
     expect(summary!.payload.text).toContain("Зведення із запізненням (відкриття о 12:00)");
     expect(reminder!.payload.text).toBe("⏰ Через 30 хв (18:00–20:00): ПК 14 — Андрій (+48 501 234 567)");
-    expect(buttons(reminder!).map((b: string) => b.split("|")[0])).toEqual(["a:y", "a:n"]);
+    expect(buttons(reminder!).map((b: string) => b.split("|")[0])).toEqual(["a:y", "a:w", "a:n"]);
 
     calls = [];
     expect((await cronAt("2026-11-20T16:35:00Z")).reminders).toEqual({ sent: 0, failed: 0 });
@@ -373,18 +373,22 @@ describe("закритий адмін-чат: нагадування і звед
     expect(google.get(BOOKINGS, 10, 7)).toBe("✅ прийшов (Сеня 16:00)");
   });
 
-  it("[✅ Прийшов] в адмін-чаті → примітка в таблиці і в повідомленні; [❌ Не прийшов] — замінює відмітку", async () => {
+  it("[✅ Прийшов] в адмін-чаті → примітка в таблиці і в повідомленні; [⏳ Очікуємо] і [❌ Не прийшов] — замінюють відмітку", async () => {
     await cronAt("2026-11-20T16:30:00Z");
     const reminder = last("sendMessage");
     const reminderMsg = msgId;
-    const [came, noShow] = buttons(reminder) as string[];
+    const [came, waiting, noShow] = buttons(reminder) as string[];
     const inAdminChat = { chat: adminChat, thread: null };
 
     await click(came!, reminderMsg, inAdminChat);
     expect(google.get(BOOKINGS, 10, 7)).toBe("✅ прийшов (Сеня 16:00)");
     expect(last("editMessageText").payload).toMatchObject({ chat_id: ADMIN_CHAT });
     expect(last("editMessageText").payload.text).toContain("✅ Прийшов — відмітив Сеня, 19.11 16:00");
-    expect(buttons(last("editMessageText"))).toEqual([came, noShow]); // можна передумати
+    expect(buttons(last("editMessageText"))).toEqual([came, waiting, noShow]); // можна передумати
+
+    await click(waiting!, reminderMsg, inAdminChat);
+    expect(google.get(BOOKINGS, 10, 7)).toBe("⏳ очікуємо (Сеня 16:00)");
+    expect(last("editMessageText").payload.text).toContain("⏳ Очікуємо — відмітив Сеня, 19.11 16:00");
 
     await click(noShow!, reminderMsg, inAdminChat);
     expect(google.get(BOOKINGS, 10, 7)).toBe("❌ не прийшов (Сеня 16:00)");
@@ -415,7 +419,7 @@ describe("закритий адмін-чат: нагадування і звед
     await cronAt("2026-11-20T19:30:00Z"); // 20:30
     const reminder = sentTo(ADMIN_CHAT).find((c) => String(c.payload.text).startsWith("⏰ Через 30 хв (21:00"))!;
     expect(reminder.payload.text).toBe("⏰ Через 30 хв (21:00–23:00): ПК 5 — Олег (tg)");
-    const [came, , open] = buttons(reminder) as string[];
+    const [came, , , open] = buttons(reminder) as string[];
     expect(open).toBe(`https://t.me/res_bot?start=bk_${OLEG}`);
 
     for (let c = 0; c <= 20; c++) google.set(BOOKINGS, 11, c, "");
