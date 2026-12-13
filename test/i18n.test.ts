@@ -214,4 +214,39 @@ describe("мова клієнта", () => {
     expect(told.payload.text).toContain("Fri 20.11.2026");
     expect(CYRILLIC.test(told.payload.text)).toBe(false);
   });
+
+  it("зміна ПК адміном — клієнту його мовою з деталями зміни, без змішування алфавітів", async () => {
+    const UK_LETTERS = /[ІіЇїЄєҐґ]/;
+    await dm(POLE, "/start");
+    google.setRow(BOOKINGS, 10, sheetRow({ date: FRI, b: 3, from: "19:00", to: "21:00", name: "Ola", contact: "@ola", id: "R-ola2" }));
+    await saveClientBooking(env.DB, "R-ola2", POLE);
+    calls = [];
+    await click(OWNER, "ap:ep:R-ola2", 1);
+    await click(OWNER, "ape:pc:4", 1);
+    await click(OWNER, "ape:pc:3", 1);
+    await click(OWNER, "ape:pcok", 1);
+    const told = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === POLE)!;
+    expect(told.payload.text).toContain("PC 3 → PC 4");
+    expect(CYRILLIC.test(told.payload.text)).toBe(false);
+
+    // Російський клієнт: у повідомленнях перенесення та зміни немає українських літер і/ї/є/ґ.
+    await dm(RUS, "/start");
+    google.setRow(BOOKINGS, 11, sheetRow({ date: FRI, b: 6, from: "19:00", to: "21:00", name: "Иван", contact: "@ivan", id: "R-ivan" }));
+    await saveClientBooking(env.DB, "R-ivan", RUS);
+    calls = [];
+    await click(OWNER, "ap:ep:R-ivan", 2);
+    await click(OWNER, "ape:pc:7", 2);
+    await click(OWNER, "ape:pc:6", 2);
+    await click(OWNER, "ape:pcok", 2);
+    const toldRu = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === RUS)!;
+    expect(toldRu.payload.text).toContain("💻 ПК: ПК 6 → ПК 7");
+    expect(UK_LETTERS.test(toldRu.payload.text)).toBe(false);
+
+    // Не-адмін з польською мовою отримує локалізовану відмову на /log
+    calls = [];
+    await dm(POLE, "/log");
+    const logDeny = calls.find((c) => c.method === "sendMessage" && c.payload.chat_id === POLE)!;
+    expect(logDeny.payload.text).toContain("administratorów");
+    expect(CYRILLIC.test(logDeny.payload.text)).toBe(false);
+  });
 });

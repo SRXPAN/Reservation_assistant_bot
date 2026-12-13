@@ -28,6 +28,7 @@ describe("міграції", () => {
       "0005_client_bookings.sql",
       "0006_admins.sql",
       "0007_user_langs.sql",
+      "0008_profiles_and_disabled_pcs.sql",
     ]);
     expect(() => fakeD1()).not.toThrow();
   });

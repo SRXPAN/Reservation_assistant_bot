@@ -66,6 +66,9 @@ const ACTION_LABELS: Record<string, string> = {
   admin_unblock: "🔓 зняв блок",
   admin_edit: "✏️ змінив бронь",
   admin_cancel: "🗑 скасував бронь",
+  admin_pc_disable: "🔧 вимкнув ПК",
+  admin_pc_enable: "✅ увімкнув ПК",
+  admin_club_config: "⚙️ змінив контакти клубу",
   admin_add: "👥 додав адміна",
   admin_remove: "👥 прибрав адміна",
   admin_invite: "🔗 створив запрошення в адміни",
@@ -78,6 +81,7 @@ const ACTION_LABELS: Record<string, string> = {
   client_book_error: "❗ помилка запису клієнтської броні",
   client_verify_error: "❗ клієнтська бронь не підтвердилась",
   client_verify_mismatch: "❗ таблиця не згодна з клієнтською бронню",
+  client_reschedule: "🕒 клієнт переніс",
   client_cancel: "🗑 клієнт скасував",
   client_confirm: "👍 клієнт підтвердив",
 };

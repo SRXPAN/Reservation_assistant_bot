@@ -30,7 +30,7 @@ import type { Env } from "./config";
 import { cacheDelete, cacheGet, cachePut, withLock } from "./db";
 import { getAccessToken, resetTokenMemory, type FetchFn } from "./google";
 import { isWithinHours, parseSchedule, type DaySchedule } from "./hours";
-import { getAuthorizedClientBooking, listClientBookings } from "./store";
+import { getAuthorizedClientBooking, getDisabledPcSet, listClientBookings } from "./store";
 import { fractionToMinutes } from "./time";
 
 export const BOOKINGS = "Бронювання";
@@ -88,6 +88,12 @@ export class BookingConflictError extends Error {
 export class BookingOutOfHoursError extends Error {
   constructor() {
     super("Обраний час виходить за межі робочих годин клубу");
+  }
+}
+
+export class PcDisabledError extends Error {
+  constructor(readonly pcs: number[]) {
+    super(`Тимчасово вимкнені ПК недоступні: ${pcs.join(", ")}`);
   }
 }
 
@@ -189,11 +195,16 @@ export async function readSnapshot(ctx: SheetCtx): Promise<Snapshot> {
 }
 
 /** Публічний знімок доступності для клієнтів: виключно `PublicSlotSummary[]` без жодних PII. */
-export async function readPublicSnapshot(ctx: SheetCtx): Promise<{ busySlots: PublicSlotSummary[]; settings: Settings }> {
-  const snap = await readSnapshot(ctx);
+export async function readPublicSnapshot(
+  ctx: SheetCtx,
+  ignoreBotId?: string,
+): Promise<{ busySlots: PublicSlotSummary[]; settings: Settings; disabledPcs: number[] }> {
+  const [snap, disabledSet] = await Promise.all([readSnapshot(ctx), getDisabledPcSet(ctx.db)]);
+  const bookings = ignoreBotId ? snap.bookings.filter((b) => b.botId !== ignoreBotId) : snap.bookings;
   return {
-    busySlots: toPublicBusySlots(snap.bookings, snap.settings.pcList, snap.settings.zones),
+    busySlots: toPublicBusySlots(bookings, snap.settings.pcList, snap.settings.zones),
     settings: snap.settings,
+    disabledPcs: [...disabledSet],
   };
 }
 
@@ -348,6 +359,9 @@ export async function placeClientBooking(
     const [raw] = await batchGet(ctx, [range(BOOKINGS, `A${FIRST_ROW}:U${LAST_ROW}`)]);
     const freshBookings = parseBookingRows(raw ?? []);
     await opts.beforeWrite?.(freshBookings);
+    const disabledSet = await getDisabledPcSet(ctx.db);
+    const blocked = booking.pcs.filter((pc) => disabledSet.has(pc));
+    if (blocked.length) throw new PcDisabledError(blocked);
     const { start, end } = bookingInterval(booking.date, booking.from, booking.to);
     if (!isWithinHours(schedule, booking.date, start, end)) throw new BookingOutOfHoursError();
     const conflicts = findConflicts({ pcs: booking.pcs, start, end }, freshBookings);
@@ -465,6 +479,7 @@ export async function changeBooking(
   id: string,
   settings: { pcList: number[]; schedule: DaySchedule[] },
   change: (current: NewBooking) => NewBooking,
+  opts: { rejectDisabledPcs?: boolean } = {},
 ): Promise<{ before: NewBooking; after: NewBooking; rows: number[] }> {
   return withLock(ctx.db, WRITE_LOCK, async () => {
     const [raw] = await batchGet(ctx, [range(BOOKINGS, `A${FIRST_ROW}:U${LAST_ROW}`)]);
@@ -475,6 +490,11 @@ export async function changeBooking(
     const after = change(before);
     const runs = splitIntoRuns(after.pcs, settings.pcList);
     if (!runs.length) throw new Error("Жодного ПК зі списку «Налаштування» не вибрано");
+    if (opts.rejectDisabledPcs) {
+      const disabledSet = await getDisabledPcSet(ctx.db);
+      const blocked = after.pcs.filter((pc) => disabledSet.has(pc));
+      if (blocked.length) throw new PcDisabledError(blocked);
+    }
     const { start, end } = bookingInterval(after.date, after.from, after.to);
     if (!isWithinHours(settings.schedule, after.date, start, end)) throw new BookingOutOfHoursError();
     const conflicts = findConflicts({ pcs: after.pcs, start, end }, fresh, id);

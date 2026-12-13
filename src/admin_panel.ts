@@ -48,7 +48,7 @@ import {
   type Keyboard,
 } from "./card";
 import { verifyWrittenBooking } from "./client_flow";
-import { botIdOf, deepLink, sheetUrl } from "./config";
+import { botIdOf, clubContactInfo, deepLink, sheetUrl } from "./config";
 import { LockBusyError } from "./db";
 import type { CallbackResult, Deps } from "./flow";
 import { windowOf } from "./hours";
@@ -78,15 +78,20 @@ import {
   getAdminChannel,
   getAdminDraft,
   getBinding,
+  getClubContactInfo,
+  getDisabledPcSet,
   kvGet,
   kvSet,
   listActiveClientBookingOwners,
   markClientBookingCancelled,
   saveAdminDraft,
+  saveClubContactField,
+  setPcDisabled,
   takePrompt,
+  type ClubContactField,
 } from "./store";
 import { MIN_PER_DAY, dateToSerial, formatHHMM, nowAbs, serialToDate, weekdayIndex, zonedNow } from "./time";
-import { businessDay, countLabel, statusMark, toEntries, type Entry } from "./views";
+import { businessDay, countLabel, freeNowView, statusMark, toEntries, type Entry } from "./views";
 
 type Answer = (r: CallbackResult) => Promise<void>;
 
@@ -161,9 +166,9 @@ export function adminHomeText(): string {
 export function adminHomeKeyboard(owner: boolean, sheetId: string): Keyboard {
   return kb(
     [btn("📅 Сьогодні", "ap:today"), btn("📅 Завтра", "ap:tomorrow"), btn("📆 Інша дата", "ap:cal")],
-    [btn("🔎 Знайти бронь", "ap:find"), btn("➕ Нова бронь", "ap:new")],
-    [btn("🚫 Заблокувати ПК/час", "ap:blk")],
-    [{ text: "📄 Таблиця", url: sheetUrl(sheetId) }, btn("ℹ️ Як це працює", "ap:help")],
+    [btn("🟢 Вільні ПК зараз", "ap:free"), btn("🔎 Знайти бронь", "ap:find"), btn("➕ Нова бронь", "ap:new")],
+    [btn("🚫 Заблокувати ПК/час", "ap:blk"), btn("🔧 Статус ПК", "ap:pcs")],
+    [btn("⚙️ Контакти клубу", "ap:cfg"), { text: "📄 Таблиця", url: sheetUrl(sheetId) }, btn("ℹ️ Як це працює", "ap:help")],
     owner ? [btn("👥 Адміни", "ap:adm"), btn("✅ Перевірка налаштувань", "ap:health")] : [],
   );
 }
@@ -381,18 +386,40 @@ function changeProblem(err: unknown): string | null {
 }
 
 /** Повідомити клієнта (якщо бронь його) про зміну чи скасування адміністратором — його мовою. */
-async function tellClient(d: Deps, id: string, text: (lang: Lang) => string) {
+async function tellClient(
+  d: Deps,
+  id: string,
+  text: (lang: Lang) => string,
+  extraButtons: (lang: Lang) => Button[][] = () => [],
+): Promise<boolean> {
   const owner = await getActiveClientBookingById(d.db, id);
   if (!owner) return false;
   const lang = await storedLang(d.db, owner.client_tg_id);
-  await d.api
+  return await d.api
     .sendMessage(owner.client_tg_id, text(lang), {
       parse_mode: "HTML",
-      reply_markup: kb([btn(tr(lang).myBookings, "c:my")]),
+      reply_markup: kb([btn(tr(lang).myBookings, "c:my")], ...extraButtons(lang)),
       link_preview_options: { is_disabled: true },
     })
-    .catch((err) => console.error("Повідомлення клієнту від адміна", id, safeError(err)));
-  return true;
+    .then(() => true)
+    .catch((err) => {
+      console.error("Повідомлення клієнту від адміна", id, safeError(err));
+      return false;
+    });
+}
+
+function formatAdminDiff(field: string, before: NewBooking, after: NewBooking, s: Settings, lang: Lang): string {
+  const t = tr(lang);
+  if (field === "pcs") return t.adminChangedDetail("pcs", pcsLabel(before.pcs, s.pcList, lang), pcsLabel(after.pcs, s.pcList, lang));
+  if (field === "date") return t.adminChangedDetail("date", dateLabel(before.date, lang), dateLabel(after.date, lang));
+  if (field === "time") {
+    const iv0 = bookingInterval(before.date, before.from, before.to);
+    const iv1 = bookingInterval(after.date, after.from, after.to);
+    return t.adminChangedDetail("time", `${formatHHMM(iv0.start)}–${endLabel(iv0.end)}`, `${formatHHMM(iv1.start)}–${endLabel(iv1.end)}`);
+  }
+  if (field === "name") return t.adminChangedDetail("name", esc(before.name), esc(after.name));
+  if (field === "contact") return t.adminChangedDetail("contact", esc(before.contact || "—"), esc(after.contact || "—"));
+  return "";
 }
 
 const clientView = (e: CardData, s: Settings, lang: Lang) =>
@@ -409,7 +436,10 @@ async function applyChange(c: Ctx, id: string, field: string, change: (cur: NewB
     const { before, after } = await changeBooking(c.d.sheet, id, s, change);
     const card = fromNew(id, after);
     await audit(c.d.db, { user_id: c.user.id, user_name: c.user.name, action: "admin_edit", card_id: id, details: { field, before, after } });
-    const told = await tellClient(c.d, id, (lang) => `${tr(lang).changedByAdmin}\n\n${clientView(card, s, lang)}`);
+    const told = await tellClient(c.d, id, (lang) => {
+      const diff = formatAdminDiff(field, before, after, s, lang);
+      return `${tr(lang).changedByAdmin}${diff ? `\n${diff}` : ""}\n\n${clientView(card, s, lang)}`;
+    });
     await renderCard(c, card, s, `✅ Збережено.${told ? " Клієнту надіслано повідомлення." : ""}`);
   } catch (err) {
     const problem = changeProblem(err);
@@ -541,12 +571,12 @@ interface PcsDraft {
 }
 
 async function showEditPcs(c: Ctx, id: string) {
-  const got = await loadEntry(c, id);
+  const [got, disabled] = await Promise.all([loadEntry(c, id), getDisabledPcSet(c.d.db)]);
   if (!got) return;
   const { e, snap } = got;
   const s = snap.settings;
   const others = snap.bookings.filter((b) => b.botId !== id);
-  const free = s.pcList.filter((pc) => e.pcs.includes(pc) || !findConflicts({ pcs: [pc], start: e.start, end: e.end }, others).length);
+  const free = s.pcList.filter((pc) => e.pcs.includes(pc) || (!disabled.has(pc) && !findConflicts({ pcs: [pc], start: e.start, end: e.end }, others).length));
   const draft: PcsDraft = { kind: "pcs", id, picked: [...e.pcs], free };
   await saveAdminDraft(c.d.db, c.user.id, c.msgId, draft);
   await renderPcsDraft(c, draft, s);
@@ -616,7 +646,13 @@ async function doCancel(c: Ctx, id: string) {
   if (!rows.length) return void (await show(c, GONE_TEXT, back));
   let told = false;
   if (kind === "client") {
-    told = await tellClient(c.d, id, (lang) => `${tr(lang).cancelledByAdmin}\n\n${clientView(e, s, lang)}\n\n${tr(lang).contactClub}`);
+    const contact = await getClubContactInfo(c.d.db, c.d.env);
+    told = await tellClient(
+      c.d,
+      id,
+      (lang) => `${tr(lang).cancelledByAdmin}\n\n${clientView(e, s, lang)}\n\n${tr(lang).contactClub}`,
+      (lang) => (contact.adminUrl ? [[{ text: tr(lang).contactAdminBtn, url: contact.adminUrl }]] : []),
+    );
     await markClientBookingCancelled(c.d.db, id);
   }
   await audit(c.d.db, { user_id: c.user.id, user_name: c.user.name, action: kind === "block" ? "admin_unblock" : "admin_cancel", card_id: id, details: { rows } });
@@ -688,6 +724,12 @@ interface WizDraft {
 
 const wizTitle = (w: WizDraft) => (w.mode === "new" ? "➕ <b>Нова бронь</b>" : "🚫 <b>Заблокувати ПК/час</b>");
 const zonePcsOf = (w: WizDraft, s: Settings) => (w.zone ? zonePCs(s.pcList, s.zones, w.zone) : [...s.pcList]);
+async function activeZonePcs(c: Ctx, w: WizDraft, s: Settings): Promise<number[]> {
+  const all = zonePcsOf(w, s);
+  if (w.mode !== "new") return all;
+  const disabled = await getDisabledPcSet(c.d.db);
+  return all.filter((pc) => !disabled.has(pc));
+}
 
 function wizSummary(w: WizDraft, s: Settings): string {
   const lines: string[] = [];
@@ -739,24 +781,31 @@ async function wizZone(c: Ctx, w: WizDraft, s: Settings) {
 
 async function wizCount(c: Ctx, w: WizDraft, s: Settings) {
   w.step = "count";
-  const zPcs = zonePcsOf(w, s);
+  const zPcs = await activeZonePcs(c, w, s);
+  if (!zPcs.length) {
+    return wizScreen(c, w, s, "⚠️ У цій зоні всі ПК тимчасово вимкнені (див. «🔧 Статус ПК»).", kb([btn("⬅️ Назад", "aw:back"), btn("❌ Скасувати", "aw:cancel")]));
+  }
   await wizScreen(c, w, s, "<b>Крок 3 · ПК.</b> Скільки ПК потрібно? Бот сам підбере вільні поруч. Або оберіть конкретні номери.", clientCountKeyboard(zPcs.length, Math.min(8, zPcs.length), "aw", false));
 }
 
 async function wizPick(c: Ctx, w: WizDraft, s: Settings) {
   w.step = "pick";
+  const zPcs = await activeZonePcs(c, w, s);
+  if (!zPcs.length) {
+    return wizScreen(c, w, s, "⚠️ У цій зоні всі ПК тимчасово вимкнені (див. «🔧 Статус ПК»).", kb([btn("⬅️ Назад", "aw:back"), btn("❌ Скасувати", "aw:cancel")]));
+  }
   w.picked ??= w.preferred ? [...w.preferred] : [];
   const extra = w.mode === "block" ? [[btn("☑️ Усі ПК зони", "aw:all")]] : [];
-  await wizScreen(c, w, s, "<b>Крок 3 · ПК.</b> Позначте потрібні ПК і натисніть «Далі».", clientPickPcsKeyboard(zonePcsOf(w, s), w.picked, "aw", extra));
+  await wizScreen(c, w, s, "<b>Крок 3 · ПК.</b> Позначте потрібні ПК і натисніть «Далі».", clientPickPcsKeyboard(zPcs, w.picked, "aw", extra));
 }
 
 async function wizTime(c: Ctx, w: WizDraft, s: Settings, notice?: string) {
   w.step = "time";
-  const snap = await readSnapshot(c.d.sheet);
+  const [snap, zPcs] = await Promise.all([readSnapshot(c.d.sheet), activeZonePcs(c, w, s)]);
   const slots = findAvailableStartTimes({
     daySerial: w.day!,
     schedule: s.schedule,
-    zonePcs: zonePcsOf(w, s),
+    zonePcs: zPcs,
     count: w.count!,
     bookings: snap.bookings,
     nowAbs: nowMin(c.d),
@@ -773,11 +822,11 @@ async function wizTime(c: Ctx, w: WizDraft, s: Settings, notice?: string) {
 
 async function wizDuration(c: Ctx, w: WizDraft, s: Settings) {
   w.step = "duration";
-  const snap = await readSnapshot(c.d.sheet);
+  const [snap, zPcs] = await Promise.all([readSnapshot(c.d.sheet), activeZonePcs(c, w, s)]);
   const options = findAvailableDurations({
     startAbs: w.startAbs!,
     schedule: s.schedule,
-    zonePcs: zonePcsOf(w, s),
+    zonePcs: zPcs,
     count: w.count!,
     bookings: snap.bookings,
     preferredPcs: w.preferred,
@@ -867,7 +916,8 @@ async function onWizardCallback(c: Ctx, data: string) {
   }
   if (data.startsWith("aw:n:")) {
     const count = Number(data.slice("aw:n:".length));
-    if (!Number.isInteger(count) || count < 1 || count > zonePcsOf(w, s).length) return c.answer({ toast: "Некоректна кількість" });
+    const zPcs = await activeZonePcs(c, w, s);
+    if (!Number.isInteger(count) || count < 1 || count > zPcs.length) return c.answer({ toast: "Некоректна кількість" });
     await c.answer({ toast: "Шукаю вільний час…" });
     Object.assign(w, { count, preferred: undefined, picked: undefined });
     return wizTime(c, w, s);
@@ -879,12 +929,13 @@ async function onWizardCallback(c: Ctx, data: string) {
   }
   if (data === "aw:all") {
     await c.answer({});
-    w.picked = zonePcsOf(w, s);
+    w.picked = await activeZonePcs(c, w, s);
     return wizPick(c, w, s);
   }
   if (data.startsWith("aw:pc:")) {
     const pc = Number(data.slice("aw:pc:".length));
-    if (!zonePcsOf(w, s).includes(pc)) return c.answer({ toast: "Некоректний ПК" });
+    const zPcs = await activeZonePcs(c, w, s);
+    if (!zPcs.includes(pc)) return c.answer({ toast: "Некоректний ПК" });
     await c.answer({});
     const picked = new Set(w.picked ?? []);
     if (picked.has(pc)) picked.delete(pc);
@@ -908,8 +959,8 @@ async function onWizardCallback(c: Ctx, data: string) {
   }
   if (data.startsWith("aw:dur:")) {
     const minutes = Number(data.slice("aw:dur:".length));
-    const snap = await readSnapshot(c.d.sheet);
-    const pcs = allocateContiguousPCs({ zonePcs: zonePcsOf(w, s), count: w.count!, start: w.startAbs!, end: w.startAbs! + minutes, bookings: snap.bookings, preferredPcs: w.preferred });
+    const [snap, zPcs] = await Promise.all([readSnapshot(c.d.sheet), activeZonePcs(c, w, s)]);
+    const pcs = allocateContiguousPCs({ zonePcs: zPcs, count: w.count!, start: w.startAbs!, end: w.startAbs! + minutes, bookings: snap.bookings, preferredPcs: w.preferred });
     if (!pcs) {
       await c.answer({ toast: "Ці ПК щойно зайняли" });
       return wizTime(c, w, s, "⚠️ Ці ПК щойно зайняли — оберіть інший час.");
@@ -1227,7 +1278,23 @@ interface Check {
   fix?: string;
 }
 
-const REQUIRED_TABLES = ["kv", "cards", "prompts", "audit_log", "locks", "cache", "sent_reminders", "client_bookings", "client_sessions", "admins", "admin_invites", "admin_drafts"];
+const REQUIRED_TABLES = [
+  "kv",
+  "cards",
+  "prompts",
+  "audit_log",
+  "locks",
+  "cache",
+  "sent_reminders",
+  "client_bookings",
+  "client_sessions",
+  "admins",
+  "admin_invites",
+  "admin_drafts",
+  "user_langs",
+  "client_profiles",
+  "disabled_pcs",
+];
 
 function serviceEmail(saKey: string): string | null {
   try {
@@ -1339,7 +1406,11 @@ export const ADMIN_CHAT_PANEL_TEXT = [
 /** Закріплене повідомлення в адмін-чаті: лише кнопки-посилання, без персональних даних. Оновлюється /start власника. */
 export async function showAdminChatPanel(d: Deps, chatId: number, thread: number | null, botUsername?: string) {
   const open = deepLink(d.env, "admin", botUsername);
-  const markup = kb([...(open ? [{ text: "🛠 Відкрити адмін-панель", url: open }] : []), { text: "📄 Таблиця", url: sheetUrl(d.env.SHEET_ID) }]);
+  const cfgUrl = deepLink(d.env, "cfg", botUsername);
+  const markup = kb(
+    [...(open ? [{ text: "🛠 Відкрити адмін-панель", url: open }] : []), { text: "📄 Таблиця", url: sheetUrl(d.env.SHEET_ID) }],
+    cfgUrl ? [{ text: "⚙️ Контакти клубу", url: cfgUrl }] : [],
+  );
   const opts = { parse_mode: "HTML" as const, reply_markup: markup, link_preview_options: { is_disabled: true } };
   const saved = await kvGet<{ chat_id: number; message_id: number }>(d.db, ADMIN_CHAT_PANEL_KEY);
   if (saved && saved.chat_id === chatId) {
@@ -1380,6 +1451,13 @@ export async function onAdminReply(d: Deps, msg: { chat_id: number; message_id: 
       } else if (what === "contact") {
         await applyChange(c, prompt.card_id, "contact", (cur) => ({ ...cur, contact: text === "-" ? "" : text.slice(0, 60) }));
       }
+    } else if (prompt.field.startsWith("cfg:")) {
+      const [, rawField, panelMsg] = prompt.field.split(":");
+      c.msgId = Number(panelMsg) || null;
+      if (!isContactField(rawField)) return true;
+      const err = await updateClubContactField(c, rawField, text);
+      if (err) await show(c, err, kb([btn("⬅️ Назад", "ap:cfg")]));
+      else await showClubSettings(c, "✅ Контакти клубу оновлено.");
     }
   } catch (err) {
     await friendlyError(c, err, null);
@@ -1394,8 +1472,147 @@ async function friendlyError(c: Ctx, err: unknown, retry: string | null) {
   await show(c, text, kb(retry ? [btn("🔄 Ще раз", retry)] : [], [HOME])).catch(() => {});
 }
 
+/** 🟢 Вільні ПК зараз + 🔧 Статус ПК (ремонт / недоступні). */
+async function showFreeNow(c: Ctx) {
+  const [snap, disabled] = await Promise.all([readSnapshot(c.d.sheet), getDisabledPcSet(c.d.db)]);
+  const entries = toEntries(snap.bookings, snap.settings.pcList);
+  const text = freeNowView(entries, snap.settings, nowMin(c.d), disabled);
+  await show(c, text, kb([btn("🔄 Оновити", "ap:free"), btn("🔧 Статус ПК", "ap:pcs")], [HOME]));
+}
+
+async function showPcStatus(c: Ctx, notice = "") {
+  const [s, disabled] = await Promise.all([loadSettings(c.d.sheet), getDisabledPcSet(c.d.db)]);
+  const disabledList = s.pcList.filter((pc) => disabled.has(pc));
+  const activeCount = s.pcList.length - disabledList.length;
+  const rows: Button[][] = [];
+  for (let i = 0; i < s.pcList.length; i += 5) {
+    rows.push(
+      s.pcList.slice(i, i + 5).map((pc) => btn(disabled.has(pc) ? `🔧 ${pc}` : `✅ ${pc}`, `ap:pct:${pc}`)),
+    );
+  }
+  const lines = [
+    "🔧 <b>Статус ПК (ремонт / недоступні)</b>",
+    "Натисніть на номер ПК, щоб вимкнути його для нових бронювань (напр. зламаний) або повернути в роботу.",
+    "",
+    `✅ В роботі: <b>${activeCount} з ${s.pcList.length}</b>`,
+    disabledList.length ? `🔧 Вимкнено: <b>ПК ${disabledList.join(", ")}</b>` : "🔧 Вимкнених ПК немає.",
+  ];
+  if (notice) lines.push("", notice);
+  await show(c, lines.join("\n"), kb(...rows, [HOME]));
+}
+
+async function togglePcStatus(c: Ctx, pc: number) {
+  const s = await loadSettings(c.d.sheet);
+  if (!s.pcList.includes(pc)) return await c.answer({ toast: "Некоректний ПК" });
+  const disabled = await getDisabledPcSet(c.d.db);
+  const nextDisabled = !disabled.has(pc);
+  await setPcDisabled(c.d.db, pc, nextDisabled, c.user.id);
+  await audit(c.d.db, {
+    user_id: c.user.id,
+    user_name: c.user.name,
+    action: nextDisabled ? "admin_pc_disable" : "admin_pc_enable",
+    details: { pc },
+  });
+  let notice = nextDisabled ? `🔧 <b>ПК ${pc}</b> вимкнено для нових бронювань.` : `✅ <b>ПК ${pc}</b> повернено в роботу.`;
+  let toast = nextDisabled ? `ПК ${pc} вимкнено` : `ПК ${pc} увімкнено`;
+  if (nextDisabled) {
+    const snap = await readSnapshot(c.d.sheet);
+    const nowAt = nowMin(c.d);
+    const affected = toEntries(snap.bookings, s.pcList).filter((e) => e.end > nowAt && e.pcs.includes(pc));
+    if (affected.length) {
+      const sample = affected
+        .slice(0, 3)
+        .map((e) => `${shortDayDate(e.date)} ${formatHHMM(e.start)} (${esc(e.name || "без імені")})`)
+        .join(", ");
+      notice += `\n\n⚠️ <b>Увага:</b> на ПК ${pc} є активні броні (${affected.length}): ${sample}. Відкрийте їх і пересадіть гостей на інші ПК.`;
+      toast = `ПК ${pc} вимкнено (є активні броні: ${affected.length}!)`;
+    }
+  }
+  await c.answer({ toast });
+  return await showPcStatus(c, notice);
+}
+
+/* ───────────── ⚙️ Контакти та адреса клубу (редагування з адмін-панелі / групи) ───────────── */
+
+const CONTACT_PROMPTS: Record<ClubContactField, { prompt: string; placeholder: string }> = {
+  address: {
+    prompt: "📍 Напишіть нову <b>адресу клубу</b> у відповідь на це повідомлення («-» — прибрати):",
+    placeholder: "вул. Перемоги, 10",
+  },
+  mapsUrl: {
+    prompt: "🗺 Надішліть <b>посилання на Google Maps</b> (<code>https://...</code>) у відповідь на це повідомлення («-» — прибрати):",
+    placeholder: "https://maps.google.com/?q=...",
+  },
+  phone: {
+    prompt: "📞 Напишіть <b>телефон клубу</b> у відповідь на це повідомлення («-» — прибрати):",
+    placeholder: "+48 500 000 000",
+  },
+  adminContact: {
+    prompt: "💬 Напишіть <b>@username або посилання t.me/...</b> поточного адміна у відповідь на це повідомлення («-» — прибрати):",
+    placeholder: "@admin_username",
+  },
+};
+
+const isContactField = (v: string | undefined): v is ClubContactField =>
+  v === "address" || v === "mapsUrl" || v === "phone" || v === "adminContact";
+
+async function showClubSettings(c: Ctx, notice = "") {
+  const contact = await getClubContactInfo(c.d.db, c.d.env);
+  const val = (s: string) => (s ? esc(s) : "<i>не вказано</i>");
+  const lines = [
+    "⚙️ <b>Контакти та адреса клубу</b>",
+    "Ці дані одразу бачать клієнти в «📍 Адреса та графік», при замовленні понад 5 ПК та при скасуванні броні.",
+    "",
+    `📍 <b>Адреса:</b> ${val(contact.address)}`,
+    `🗺 <b>Google Maps:</b> ${val(contact.mapsUrl)}`,
+    `📞 <b>Телефон:</b> ${val(contact.phone)}`,
+    `💬 <b>Адмін:</b> ${val(contact.adminUrl)}`,
+    ...(notice ? ["", notice] : []),
+  ];
+  await show(
+    c,
+    lines.join("\n"),
+    kb(
+      [btn("📍 Адреса", "ap:cfge:address"), btn("🗺 Google Maps", "ap:cfge:mapsUrl")],
+      [btn("📞 Телефон", "ap:cfge:phone"), btn("💬 Адмін", "ap:cfge:adminContact")],
+      [HOME],
+    ),
+  );
+}
+
+/** Пряме відкриття налаштувань контактів (?start=cfg або /settings у ЛС). */
+export async function sendAdminClubSettings(d: Deps, user: PanelUser) {
+  await showClubSettings({ d, user, chatId: user.id, msgId: null, answer: async () => {} });
+}
+
+async function updateClubContactField(c: Ctx, field: ClubContactField, raw: string): Promise<string | null> {
+  const clearing = raw === "-";
+  let value = "";
+  if (!clearing) {
+    if (field === "mapsUrl") {
+      if (!/^https?:\/\/\S+$/i.test(raw)) return "⚠️ Посилання на карту має починатися з <code>https://</code> або <code>http://</code>.";
+      value = raw.slice(0, 300);
+    } else if (field === "adminContact") {
+      if (!clubContactInfo({ ADMIN_CONTACT: raw }).adminUrl) return "⚠️ Вкажіть <code>@username</code> або посилання <code>https://t.me/...</code>.";
+      value = raw.slice(0, 120);
+    } else if (field === "phone") {
+      value = raw.slice(0, 40);
+    } else {
+      value = raw.slice(0, 120);
+    }
+  }
+  await saveClubContactField(c.d.db, field, value);
+  await audit(c.d.db, {
+    user_id: c.user.id,
+    user_name: c.user.name,
+    action: "admin_club_config",
+    details: { field, cleared: clearing },
+  });
+  return null;
+}
+
 /** Дії, які безпечно повторити кнопкою «🔄 Ще раз» (без подвійного запису чи подвійного повідомлення клієнту). */
-const RETRYABLE = /^ap:(home|today|tomorrow|day:|cal|b:|e:|ed:|edc:|et:|ett:|ep:|help|health|adm$)/;
+const RETRYABLE = /^ap:(home|today|tomorrow|free|pcs|cfg|day:|cal|b:|e:|ed:|edc:|et:|ett:|ep:|help|health|adm$)/;
 
 /** Кнопки адмін-панелі (ap:*, aw:*, ape:*, ad:*). Викликати лише для адміна (isAdminAsync) і лише в ЛС. */
 export async function onAdminCallback(d: Deps, q: { data: string; chat_id: number; message_id: number }, user: PanelUser, answer: Answer): Promise<void> {
@@ -1442,6 +1659,23 @@ async function route(c: Ctx, data: string, messageId: number): Promise<unknown> 
       const s = await loadSettings(d.sheet);
       const today = businessDay(s.schedule, nowMin(d));
       return await showDay(c, act === "today" ? today : today + 1);
+    }
+    case "free":
+      await answer({ toast: "Дивлюся в таблицю…" });
+      return await showFreeNow(c);
+    case "pcs":
+      await answer({});
+      return await showPcStatus(c);
+    case "pct":
+      return await togglePcStatus(c, Number(arg));
+    case "cfg":
+      await answer({});
+      return await showClubSettings(c);
+    case "cfge": {
+      if (!isContactField(arg)) return await answer({});
+      await answer({});
+      const cfg = CONTACT_PROMPTS[arg];
+      return await askText(c, cfg.prompt, cfg.placeholder, `cfg:${arg}:${messageId}`, null);
     }
     case "day":
       await answer({ toast: "Дивлюся в таблицю…" });

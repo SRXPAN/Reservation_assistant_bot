@@ -1,6 +1,7 @@
 // Тексти і кнопки для клієнта (4 мови) й адмін-панелі (українською). Без мережі — перевіряється тестами.
 
 import { pcsInRange, splitIntoRuns, type DurationOption } from "./bookings";
+import type { ClubContactInfo } from "./config";
 import { windowOf, type DaySchedule } from "./hours";
 import { tr, type Lang } from "./i18n";
 import { MIN_PER_DAY, formatDate, formatHHMM, serialToDate, weekdayIndex } from "./time";
@@ -81,7 +82,12 @@ function dayScheduleLine(d: DaySchedule, lang: Lang): string {
   return `${formatHHMM(d.start)} – ${d.end % MIN_PER_DAY === 0 && d.end === MIN_PER_DAY ? "00:00" : formatHHMM(d.end)}`;
 }
 
-export function clientInfoText(settings: CardSettings, lang: Lang = "uk"): string {
+export function clientInfoText(
+  settings: CardSettings,
+  lang: Lang = "uk",
+  contact?: ClubContactInfo,
+  disabledPcs?: ReadonlySet<number>,
+): string {
   const t = tr(lang);
   const day = (i: number) => cap(t.weekdays[i]!);
   // Групуємо сусідні дні з однаковим графіком, напр. Пн–Ср: 12:00 – 00:00.
@@ -94,14 +100,21 @@ export function clientInfoText(settings: CardSettings, lang: Lang = "uk"): strin
   });
   const schedLines = groups.map((g) => `• <b>${g.from === g.to ? day(g.from) : `${day(g.from)}–${day(g.to)}`}:</b> ${g.label}`);
 
+  const activePcs = disabledPcs?.size ? settings.pcList.filter((pc) => !disabledPcs.has(pc)) : settings.pcList;
   const zoneCounts = new Map<string, number>();
-  for (const pc of settings.pcList) {
+  for (const pc of activePcs) {
     const z = (settings.zones[pc] ?? "").trim() || t.zoneGeneral;
     zoneCounts.set(z, (zoneCounts.get(z) ?? 0) + 1);
   }
   const zoneLines = [...zoneCounts.entries()].map(([z, n]) => `• ${esc(z)}: ${n} ${t.pc}`);
 
-  return [t.infoTitle, "", t.hoursTitle, ...schedLines, "", t.zonesTitle, ...zoneLines].join("\n");
+  const head: string[] = [t.infoTitle];
+  if (contact?.address || contact?.phone) {
+    head.push("");
+    if (contact.address) head.push(`📍 <b>${t.hAddress}:</b> ${esc(contact.address)}`);
+    if (contact.phone) head.push(`📞 <b>${t.hPhone}:</b> ${esc(contact.phone)}`);
+  }
+  return [...head, "", t.hoursTitle, ...schedLines, "", t.zonesTitle, ...zoneLines].join("\n");
 }
 
 /** Вибір мови (кнопки з прапорами). */
@@ -202,18 +215,23 @@ export function clientDurationKeyboard(options: DurationOption[], p = "c", lang:
   return { inline_keyboard: rows };
 }
 
-export function clientNameKeyboard(tgName: string, lang: Lang = "uk"): Keyboard {
+export function clientNameKeyboard(tgName: string, lang: Lang = "uk", savedName = ""): Keyboard {
   const t = tr(lang);
   const rows: Button[][] = [];
-  if (tgName.trim()) rows.push([{ text: t.recordAs(tgName.trim().slice(0, 32)), callback_data: "c:nm:tg" }]);
+  const saved = savedName.trim().slice(0, 32);
+  const tg = tgName.trim().slice(0, 32);
+  if (saved) rows.push([{ text: t.recordAs(saved), callback_data: "c:nm:saved" }]);
+  if (tg && tg !== saved) rows.push([{ text: t.recordAs(tg), callback_data: "c:nm:tg" }]);
   rows.push([{ text: t.otherName, callback_data: "c:nm:edit" }]);
   rows.push(backCancel("c", lang));
   return { inline_keyboard: rows };
 }
 
-export function clientContactKeyboard(hasUsername: boolean, lang: Lang = "uk"): Keyboard {
+export function clientContactKeyboard(hasUsername: boolean, lang: Lang = "uk", savedPhone = ""): Keyboard {
   const t = tr(lang);
   const rows: Button[][] = [];
+  const phone = savedPhone.trim();
+  if (phone) rows.push([{ text: t.useSavedPhone(phone), callback_data: "c:ct:saved" }]);
   if (hasUsername) {
     rows.push([{ text: t.continueNoPhone, callback_data: "c:ct:skip" }]);
     rows.push([{ text: t.addPhone, callback_data: "c:ct:phone" }]);
@@ -290,4 +308,13 @@ export function adminNewClientBookingText(v: ClientConfirmView, pcList: number[]
 export function adminClientCancelledText(p: { date: number; start: number; end: number; pcs: number[]; name: string }, pcList: number[]): string {
   const when = `${formatHHMM(p.start)}–${p.end % MIN_PER_DAY === 0 ? "24:00" : formatHHMM(p.end)}`;
   return `🗑 Клієнт скасував бронь: ${shortDayDate(p.date)} · ${when} · ${pcsLabel(p.pcs, pcList)} · ${esc(p.name || "без імені")}`;
+}
+
+export function adminClientRescheduledText(
+  p: { oldStart: number; oldEnd: number; newStart: number; newEnd: number; pcs: number[]; name: string },
+  pcList: number[],
+): string {
+  const fmtSpan = (s: number, e: number) =>
+    `${shortDayDate(Math.floor(s / MIN_PER_DAY))} ${formatHHMM(s)}–${e % MIN_PER_DAY === 0 ? "24:00" : formatHHMM(e)}`;
+  return `🕒 Клієнт переніс бронь: ${pcsLabel(p.pcs, pcList)} · ${esc(p.name || "без імені")} · ${fmtSpan(p.oldStart, p.oldEnd)} → ${fmtSpan(p.newStart, p.newEnd)}`;
 }

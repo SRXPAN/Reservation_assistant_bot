@@ -15,6 +15,14 @@ export interface Env {
   ADMIN_CHAT_ID?: string;
   /** Гілка форуму в адмін-чаті; порожньо — General / звичайна група. */
   ADMIN_THREAD_ID?: string;
+  /** Фізична адреса клубу (показується клієнтам у «Адреса та графік»). */
+  CLUB_ADDRESS?: string;
+  /** Посилання на Google Maps / навігатор для кнопки «Відкрити карту». */
+  CLUB_MAPS_URL?: string;
+  /** Контактний телефон клубу (опціонально). */
+  CLUB_PHONE?: string;
+  /** Посилання або @username адміна для кнопки «Написати адміну» (напр. @vade_admin або https://t.me/...). */
+  ADMIN_CONTACT?: string;
   TZ: string;
   SHEET_ID: string;
   BOT_INFO: string;
@@ -69,6 +77,35 @@ export function getBotUsername(env: Env, fallback?: string): string | null {
 }
 
 export const sheetUrl = (sheetId: string) => `https://docs.google.com/spreadsheets/d/${sheetId}/edit`;
+
+export interface ClubContactInfo {
+  address: string;
+  mapsUrl: string;
+  phone: string;
+  adminUrl: string;
+}
+
+function normalizeTelegramUrl(raw: string | undefined): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s) || /^tg:\/\//i.test(s)) return s;
+  const handle = s.replace(/^@/, "").replace(/^t\.me\//i, "").trim();
+  return handle ? `https://t.me/${handle}` : "";
+}
+
+function normalizeHttpUrl(raw: string | undefined): string {
+  const s = (raw ?? "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
+export function clubContactInfo(env: Pick<Env, "CLUB_ADDRESS" | "CLUB_MAPS_URL" | "CLUB_PHONE" | "ADMIN_CONTACT">): ClubContactInfo {
+  return {
+    address: (env.CLUB_ADDRESS ?? "").trim(),
+    mapsUrl: normalizeHttpUrl(env.CLUB_MAPS_URL),
+    phone: (env.CLUB_PHONE ?? "").trim(),
+    adminUrl: normalizeTelegramUrl(env.ADMIN_CONTACT),
+  };
+}
 
 /** Посилання, що відкриває ЛС з ботом з параметром: t.me/<бот>?start=<payload>. null — username невідомий. */
 export function deepLink(env: Env, payload: string, fallbackUsername?: string): string | null {

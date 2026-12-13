@@ -14,14 +14,16 @@ import {
   onAdminReply,
   onInviteAccept,
   onInviteStart,
+  sendAdminClubSettings,
   sendAdminHome,
   sendBookingCard,
   sendDayList,
   showAdminChatPanel,
   type PanelUser,
 } from "./admin_panel";
+import { esc } from "./card";
 import { onClientCallback, onClientContact, onClientStart, onClientText, type ClientUser } from "./client_flow";
-import { getBotUsername, getConfig, type Env } from "./config";
+import { deepLink, getBotUsername, getConfig, type Env } from "./config";
 import {
   PUBLIC_ENTRY_BUTTONS,
   PUBLIC_ENTRY_TEXT,
@@ -36,7 +38,7 @@ import {
 import { auditText, type Deps } from "./flow";
 import { safeError } from "./log";
 import { onAttendance } from "./reminders";
-import { audit, getAdminChannel, getBinding, setBinding, type Binding } from "./store";
+import { audit, getAdminChannel, getBinding, getClubContactInfo, setBinding, type Binding } from "./store";
 
 export interface BotOptions {
   /** До якого моменту (мс) треба закінчити обробку. */
@@ -152,7 +154,8 @@ export function createBot(env: Env, opts: BotOptions): Bot {
       if (ctx.from?.is_bot) return;
       const payload = typeof ctx.match === "string" ? ctx.match.trim() : "";
       if (payload.startsWith("adm_")) return onInviteStart(deps, panelUser(ctx), payload.slice(4));
-      if (/^(admin|bk_|day_)/.test(payload) && (await isAdmin(ctx.from?.id))) {
+      if (/^(admin|cfg)$|^(bk_|day_)/.test(payload) && (await isAdmin(ctx.from?.id))) {
+        if (payload === "cfg") return sendAdminClubSettings(deps, panelUser(ctx));
         if (payload.startsWith("bk_")) return sendBookingCard(deps, panelUser(ctx), payload.slice(3));
         if (payload.startsWith("day_") && Number.isInteger(Number(payload.slice(4)))) return sendDayList(deps, panelUser(ctx), Number(payload.slice(4)));
         return sendAdminHome(deps, panelUser(ctx));
@@ -209,11 +212,44 @@ export function createBot(env: Env, opts: BotOptions): Bot {
     await sendAdminHome(deps, panelUser(ctx));
   });
 
+  // /settings: контакти та адреса клубу (в ЛС — редагування; в закритому адмін-чаті — поточні дані + кнопка переходу).
+  bot.command("settings", async (ctx) => {
+    const thread = threadOf(ctx.msg);
+    if (ctx.chat.type === "private") {
+      if (!(await isAdmin(ctx.from?.id))) {
+        await ctx.reply(tr((await clientUser(ctx)).lang).adminsOnly);
+        return;
+      }
+      await sendAdminClubSettings(deps, panelUser(ctx));
+      return;
+    }
+    if (!inAdminChannel(ctx.chat.id, thread) || !(await isAdmin(ctx.from?.id))) {
+      await replyDmRedirect(ctx, thread);
+      return;
+    }
+    const c = await getClubContactInfo(env.DB, env);
+    const val = (s: string) => (s ? esc(s) : "<i>не вказано</i>");
+    const cfgUrl = deepLink(env, "cfg", ctx.me?.username);
+    const text = [
+      "⚙️ <b>Контакти та адреса клубу</b>",
+      `📍 <b>Адреса:</b> ${val(c.address)}`,
+      `🗺 <b>Google Maps:</b> ${val(c.mapsUrl)}`,
+      `📞 <b>Телефон:</b> ${val(c.phone)}`,
+      `💬 <b>Адмін:</b> ${val(c.adminUrl)}`,
+    ].join("\n");
+    await ctx.reply(text, {
+      parse_mode: "HTML",
+      message_thread_id: thread ?? undefined,
+      link_preview_options: { is_disabled: true },
+      ...(cfgUrl ? { reply_markup: { inline_keyboard: [[{ text: "⚙️ Змінити контакти", url: cfgUrl }]] } } : {}),
+    });
+  });
+
   // /log: останні дії (лише адміністратор; в особистих або в закритому адмін-чаті).
   bot.command("log", async (ctx) => {
     const thread = threadOf(ctx.msg);
     if (!(await isAdmin(ctx.from?.id))) {
-      if (ctx.chat.type === "private") await ctx.reply("⛔ Команда доступна лише адміністраторам.");
+      if (ctx.chat.type === "private") await ctx.reply(tr((await clientUser(ctx)).lang).adminsOnly);
       return;
     }
     if (ctx.chat.type !== "private" && !inAdminChannel(ctx.chat.id, thread)) return;

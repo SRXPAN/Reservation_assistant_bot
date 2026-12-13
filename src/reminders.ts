@@ -145,6 +145,8 @@ export async function runReminders(d: Deps): Promise<RunResult> {
   }
 
   await d.db.prepare("DELETE FROM sent_reminders WHERE created_at < datetime('now', ?1)").bind(`-${KEEP_DAYS} days`).run();
+  await d.db.prepare("DELETE FROM client_sessions WHERE updated_at < datetime('now', '-2 days')").run();
+  await d.db.prepare("DELETE FROM admin_invites WHERE expires_at < datetime('now', '-1 day')").run();
   return channel ? { sent, failed } : { sent, failed, skipped: "адмін-чат не задано (ADMIN_CHAT_ID) — лише нагадування клієнтам у ЛС" };
 }
 

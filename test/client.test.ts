@@ -10,7 +10,7 @@ import { resetTokenMemory } from "../src/google";
 import { runCron } from "../src/index";
 import { safeError } from "../src/log";
 import { BOOKINGS, SETTINGS } from "../src/sheet";
-import { getClientBooking, getClientSession, saveClientBooking } from "../src/store";
+import { getClientBooking, getClientSession, saveClientBooking, setPcDisabled } from "../src/store";
 import { dateToSerial } from "../src/time";
 import { FakeGoogle, makeServiceAccountKey } from "./fakeSheets";
 import { CLUB_HOURS_ROWS, PC_LIST, fakeD1, sheetRow } from "./helpers";
@@ -746,5 +746,136 @@ describe("підтвердження броні: збої, ліміт і пер�
     expect(sends).toHaveLength(1);
     expect(sends[0]!.payload.chat_id).toBe(CLIENT_1);
     expect(sends[0]!.payload.text).toContain("⏰ Нагадуємо: ваша бронь");
+  });
+
+  const lastToast = () => last("answerCallbackQuery").payload.text as string;
+
+  it("📍 Адреса та графік показує адресу, телефон, карту і зв'язок з адміном з wrangler.toml", async () => {
+    env.CLUB_ADDRESS = "вул. Перемоги, 10";
+    env.CLUB_MAPS_URL = "https://maps.google.com/?q=52.23,21.01";
+    env.CLUB_PHONE = "+48 500 000 000";
+    env.ADMIN_CONTACT = "@club_manager";
+
+    await sendPm("/start", alex);
+    const w = msgId;
+    await clickPm("c:info", w, alex);
+    expect(lastEdit()).toContain("вул. Перемоги, 10");
+    expect(lastEdit()).toContain("+48 500 000 000");
+    expect(buttons(last("editMessageText"))).toContain("https://maps.google.com/?q=52.23,21.01");
+    expect(buttons(last("editMessageText"))).toContain("https://t.me/club_manager");
+
+    await clickPm("c:book", w, alex);
+    await clickPm(`c:d:${FRI}`, w, alex);
+    await clickPm("c:z:0", w, alex);
+    await clickPm("c:more", w, alex);
+    expect(lastEdit()).toContain("+48 500 000 000");
+    expect(buttons(last("editMessageText"))).toContain("https://t.me/club_manager");
+  });
+
+  it("минулі дати відхиляються і вимкнені ПК не доступні клієнту", async () => {
+    await setPcDisabled(env.DB, 3, true, OWNER);
+    await sendPm("/start", alex);
+    const w = msgId;
+    await clickPm("c:book", w, alex);
+    await clickPm(`c:d:${THU - 1}`, w, alex);
+    expect(lastToast()).toBe("Минула дата недоступна");
+
+    await clickPm(`c:d:${FRI}`, w, alex);
+    await clickPm("c:z:0", w, alex);
+    await clickPm("c:pick", w, alex);
+    expect(buttons(last("editMessageText"))).not.toContain("c:pc:3");
+
+    await clickPm("c:pc:3", w, alex);
+    expect(lastToast()).toBe("Некоректний ПК");
+  });
+
+  it("профіль клієнта: повторне бронювання без @username підтягує ім'я та телефон в 1 клік", async () => {
+    const noNick = { userId: CLIENT_2, firstName: "Боб" };
+    await sendPm("/start", noNick);
+    const w1 = msgId;
+    await clickPm("c:book", w1, noNick);
+    await clickPm(`c:d:${FRI}`, w1, noNick);
+    await clickPm("c:z:0", w1, noNick);
+    await clickPm("c:n:1", w1, noNick);
+    await clickPm(`c:t:${FRI * 1440 + 18 * 60}`, w1, noNick);
+    await clickPm("c:dur:60", w1, noNick);
+    await clickPm("c:nm:edit", w1, noNick);
+    await sendPm("Максим", noNick);
+    await sendPm("+48 601 702 803", noNick);
+    await clickPm("c:ok", w1, noNick);
+    expect(lastEdit()).toContain("✅ <b>Бронь підтверджено!</b>");
+
+    await sendPm("/start", noNick);
+    const w2 = msgId;
+    await clickPm("c:book", w2, noNick);
+    await clickPm(`c:d:${FRI + 1}`, w2, noNick);
+    await clickPm("c:z:0", w2, noNick);
+    await clickPm("c:n:1", w2, noNick);
+    await clickPm(`c:t:${(FRI + 1) * 1440 + 15 * 60}`, w2, noNick);
+    await clickPm("c:dur:60", w2, noNick);
+    expect(buttons(last("editMessageText"))).toContain("c:nm:saved");
+    await clickPm("c:nm:saved", w2, noNick);
+    expect(buttons(last("editMessageText"))).toContain("c:ct:saved");
+    await clickPm("c:ct:saved", w2, noNick);
+    expect(lastEdit()).toContain("👤 <b>Ім'я:</b> Максим");
+    expect(lastEdit()).toContain("📞 <b>Контакт:</b> +48 601 702 803");
+  });
+
+  it("перенесення часу клієнтом: працює, сповіщає адмінів і захищене від IDOR та пізнього перенесення", async () => {
+    const w1 = await toConfirm(18);
+    await clickPm("c:ok", w1, alex);
+    const bookingId = parseBookingRows(google.read(`'${BOOKINGS}'!A10:U30`)).find((b) => b.name === "Олексій")!.botId!;
+
+    // Чужий клієнт (CLIENT_2) не може перенести бронь CLIENT_1 (IDOR)
+    const bob = { userId: CLIENT_2, firstName: "Боб" };
+    await sendPm("/start", bob);
+    await clickPm(`c:myres:${bookingId}`, msgId, bob);
+    expect(lastToast()).toBe("Бронь недоступна.");
+
+    // Олексій переносить з пт 18:00–19:00 на сб 15:00–17:00
+    calls = [];
+    await clickPm("c:my", w1, alex);
+    await clickPm(`c:myview:${bookingId}`, w1, alex);
+    expect(buttons(last("editMessageText"))).toContain(`c:myres:${bookingId}`);
+    await clickPm(`c:myres:${bookingId}`, w1, alex);
+    await clickPm(`c:rs:d:${FRI + 1}`, w1, alex);
+    await clickPm(`c:rs:t:${(FRI + 1) * 1440 + 15 * 60}`, w1, alex);
+    await clickPm("c:rs:dur:120", w1, alex);
+    expect(lastEdit()).toContain("Підтвердіть перенесення броні");
+    await clickPm("c:rs:ok", w1, alex);
+    expect(lastEdit()).toContain("✅ <b>Бронь перенесено!</b>");
+    expect(lastEdit()).toContain("15:00 – 17:00");
+    expect(adminMsgs().at(-1)).toContain("🕒 Клієнт переніс бронь");
+
+    // Очищення застарілої сесії в Cron
+    await env.DB.prepare("INSERT INTO client_sessions (user_id, step, data, updated_at) VALUES (9999, 'date', '{}', datetime('now', '-5 days'))").run();
+    const res = await runCron(env, { api: cronApi(), fetch: google.fetch, now: () => new Date("2026-11-21T13:40:00Z") });
+    expect(res.reminders).toBeTruthy();
+    const stale = await env.DB.prepare("SELECT user_id FROM client_sessions WHERE user_id = 9999").first();
+    expect(stale).toBeNull();
+
+    // 14:40 за Варшавою, старт о 15:00 — лишилось 20 хв (< 30 хв), перенесення заборонене
+    const lateCalls: Call[] = [];
+    const lateBot = createBot(env, {
+      fetch: google.fetch,
+      now: () => new Date("2026-11-21T13:40:00Z"),
+      deadline: Date.now() + 20_000,
+    });
+    lateBot.api.config.use(async (_prev, method, payload) => {
+      lateCalls.push({ method, payload: payload as Record<string, any> });
+      return { ok: true, result: { message_id: 901 } } as any;
+    });
+    await lateBot.handleUpdate({
+      update_id: ++msgId,
+      callback_query: {
+        id: "q-late",
+        chat_instance: "c",
+        from: pmUser(CLIENT_1, "Олексій", "alex"),
+        data: `c:myres:${bookingId}`,
+        message: { message_id: w1, date: 0, chat: { id: CLIENT_1, type: "private", first_name: "Олексій" } },
+      },
+    } as any);
+    const ans = lateCalls.find((c) => c.method === "answerCallbackQuery");
+    expect(ans?.payload.text).toContain("не пізніше ніж за 30 хв");
   });
 });

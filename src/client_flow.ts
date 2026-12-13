@@ -18,6 +18,7 @@ import {
 } from "./bookings";
 import {
   adminClientCancelledText,
+  adminClientRescheduledText,
   adminNewClientBookingText,
   clientConfirmDetails,
   clientConfirmKeyboard,
@@ -38,6 +39,7 @@ import {
   esc,
   languageKeyboard,
   pcsLabel,
+  type Button,
   type ClientConfirmView,
   type Keyboard,
 } from "./card";
@@ -51,9 +53,13 @@ import { safeError } from "./log";
 import { clientReminderKeyboard, onClientReminderConfirm } from "./reminders";
 import {
   BookingConflictError,
+  BookingMissingError,
   BookingOutOfHoursError,
+  BookingOverlapError,
+  PcDisabledError,
   SheetFullError,
   WriteVerifyError,
+  changeBooking,
   clearBooking,
   loadSettings,
   placeClientBooking,
@@ -68,10 +74,14 @@ import {
   clearClientSession,
   getAdminChannel,
   getAuthorizedClientBooking,
+  getClientProfile,
   getClientSession,
+  getClubContactInfo,
+  getDisabledPcSet,
   listClientBookings,
   markClientBookingCancelled,
   saveClientBooking,
+  saveClientProfile,
   saveClientSession,
   transitionClientSession,
 } from "./store";
@@ -80,6 +90,7 @@ import { businessDay, publicAvailabilityView } from "./views";
 
 export const MAX_CLIENT_BOOKINGS = 2;
 export const MAX_CLIENT_PCS = 5;
+export const RESCHEDULE_CUTOFF_MIN = 30;
 export const CLIENT_NOTE = "клієнт через бот";
 
 export interface ClientUser {
@@ -108,13 +119,21 @@ interface ClientWizardData {
   pcs?: number[];
   name?: string;
   contact?: string;
+  savedPhone?: string;
   phonePromptMsgId?: number;
   editing?: boolean;
+  rescheduleId?: string;
 }
 
 interface PublicSnapshot {
   busySlots: PublicSlotSummary[];
   settings: Settings;
+  disabledPcs?: number[];
+}
+
+function activeZonePcs(settings: Settings, zone: string, disabledPcs: readonly number[] | ReadonlySet<number> = []): number[] {
+  const set = disabledPcs instanceof Set ? disabledPcs : new Set(disabledPcs);
+  return zonePCs(settings.pcList, settings.zones, zone).filter((pc) => !set.has(pc));
 }
 
 const now = (d: Deps) => (d.now ? d.now() : new Date());
@@ -215,9 +234,21 @@ async function showZoneStep(d: Deps, chatId: number, msgId: number, user: U, dat
 
 async function showCountStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
   const t = tr(user.lang);
-  const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
+  const disabled = await getDisabledPcSet(d.db);
+  const zPcs = activeZonePcs(settings, data.zone!, disabled);
   await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "count", data });
   const head = headerSummary({ ...data, count: undefined, preferredPcs: undefined }, settings.pcList, user.lang);
+  if (!zPcs.length) {
+    await editWizard(d, chatId, msgId, `${head}\n\n${t.pcUnavailable}`, {
+      inline_keyboard: [
+        [
+          { text: t.back, callback_data: "c:back" },
+          { text: t.cancel, callback_data: "c:cancel" },
+        ],
+      ],
+    });
+    return;
+  }
   await editWizard(
     d,
     chatId,
@@ -229,10 +260,22 @@ async function showCountStep(d: Deps, chatId: number, msgId: number, user: U, da
 
 async function showPickPcsStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
   const t = tr(user.lang);
-  const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
-  const selected = data.pickedPcs ?? [];
+  const disabled = await getDisabledPcSet(d.db);
+  const zPcs = activeZonePcs(settings, data.zone!, disabled);
+  const selected = (data.pickedPcs ?? []).filter((pc) => zPcs.includes(pc));
   await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "pick_pcs", data });
   const head = headerSummary({ ...data, count: undefined, preferredPcs: undefined }, settings.pcList, user.lang);
+  if (!zPcs.length) {
+    await editWizard(d, chatId, msgId, `${head}\n\n${t.pcUnavailable}`, {
+      inline_keyboard: [
+        [
+          { text: t.back, callback_data: "c:back" },
+          { text: t.cancel, callback_data: "c:cancel" },
+        ],
+      ],
+    });
+    return;
+  }
   await editWizard(
     d,
     chatId,
@@ -252,7 +295,7 @@ async function showTimeStep(
   customNotice?: string,
 ) {
   const t = tr(user.lang);
-  const zPcs = zonePCs(pub.settings.pcList, pub.settings.zones, data.zone!);
+  const zPcs = activeZonePcs(pub.settings, data.zone!, pub.disabledPcs);
   const slots = findAvailableStartTimes({
     daySerial: data.daySerial!,
     schedule: pub.settings.schedule,
@@ -289,7 +332,7 @@ async function showTimeStep(
 
 async function showDurationStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, pub: PublicSnapshot) {
   const t = tr(user.lang);
-  const zPcs = zonePCs(pub.settings.pcList, pub.settings.zones, data.zone!);
+  const zPcs = activeZonePcs(pub.settings, data.zone!, pub.disabledPcs);
   const options = findAvailableDurations({
     startAbs: data.startAbs!,
     schedule: pub.settings.schedule,
@@ -324,13 +367,14 @@ async function showNameStep(d: Deps, chatId: number, msgId: number, user: Client
   const t = tr(user.lang);
   await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "name", data });
   const tgName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
+  const profile = await getClientProfile(d.db, user.id);
   const head = headerSummary(data, settings.pcList, user.lang);
   await editWizard(
     d,
     chatId,
     msgId,
     `${head}\n\n${t.step5}`,
-    clientNameKeyboard(tgName, user.lang),
+    clientNameKeyboard(tgName, user.lang, profile?.name ?? ""),
   );
 }
 
@@ -344,10 +388,11 @@ async function enterPhoneInput(
   errorText?: string,
 ) {
   const t = tr(user.lang);
+  const profile = await getClientProfile(d.db, user.id);
+  const savedPhone = profile?.phone ?? "";
   const head = headerSummary(data, settings.pcList, user.lang);
-  const body =
-    errorText ?? t.step6Phone;
-  await editWizard(d, chatId, msgId, `${head}\n\n${body}`, clientContactKeyboard(false, user.lang));
+  const body = errorText ?? t.step6Phone;
+  await editWizard(d, chatId, msgId, `${head}\n\n${body}`, clientContactKeyboard(false, user.lang, savedPhone));
   if (!data.phonePromptMsgId) {
     const sent = await d.api.sendMessage(chatId, t.phonePrompt, {
       reply_markup: {
@@ -364,6 +409,7 @@ async function enterPhoneInput(
 async function showContactStep(d: Deps, chatId: number, msgId: number, user: ClientUser, data: ClientWizardData, settings: Settings) {
   const t = tr(user.lang);
   if (user.username) {
+    const profile = await getClientProfile(d.db, user.id);
     await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "contact", data });
     const head = headerSummary(data, settings.pcList, user.lang);
     await editWizard(
@@ -371,7 +417,7 @@ async function showContactStep(d: Deps, chatId: number, msgId: number, user: Cli
       chatId,
       msgId,
       `${head}\n\n${t.step6Username(esc(user.username))}`,
-      clientContactKeyboard(true, user.lang),
+      clientContactKeyboard(true, user.lang, profile?.phone ?? ""),
     );
   } else {
     await enterPhoneInput(d, chatId, msgId, user, data, settings);
@@ -607,6 +653,10 @@ async function confirmClientBooking(
   }
 
   await clearClientSession(d.db, user.id);
+  await saveClientProfile(d.db, user.id, {
+    name: data.name,
+    ...(data.savedPhone ? { phone: data.savedPhone } : {}),
+  }).catch(() => {});
   await audit(d.db, {
     user_id: user.id,
     user_name: user.displayName,
@@ -663,6 +713,7 @@ async function onConfirmError(
     err instanceof ClientLimitError ||
     err instanceof BookingConflictError ||
     err instanceof BookingOutOfHoursError ||
+    err instanceof PcDisabledError ||
     err instanceof SheetFullError ||
     err instanceof LockBusyError;
   if (attempt.linked && beforeWrite) {
@@ -686,8 +737,23 @@ async function onConfirmError(
     return;
   }
 
+  if (err instanceof PcDisabledError && settings) {
+    await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "confirm", data });
+    const head = headerSummary(data, settings.pcList, user.lang);
+    await editWizard(d, q.chat_id, q.message_id, `${head}\n\n${t.pcUnavailable}`, {
+      inline_keyboard: [
+        [
+          { text: t.editZone, callback_data: "c:ed:zone" },
+          { text: t.cancel, callback_data: "c:cancel" },
+        ],
+      ],
+    });
+    return;
+  }
+
   if (err instanceof BookingConflictError && settings) {
-    const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
+    const disabled = await getDisabledPcSet(d.db);
+    const zPcs = activeZonePcs(settings, data.zone!, disabled);
     const slots = findAvailableStartTimes({
       daySerial: data.daySerial!,
       schedule: settings.schedule,
@@ -901,10 +967,16 @@ async function handleClientCallback(
   if (dataStr === "c:info") {
     await answer({});
     const pub = await readPublicSnapshot(d.sheet);
-    const availability = publicAvailabilityView(pub.busySlots, pub.settings, nowMin(d), user.lang);
-    await editWizard(d, q.chat_id, q.message_id, `${clientInfoText(pub.settings, user.lang)}\n\n${availability}`, {
+    const disabledSet = new Set(pub.disabledPcs ?? []);
+    const contact = await getClubContactInfo(d.db, d.env);
+    const availability = publicAvailabilityView(pub.busySlots, pub.settings, nowMin(d), user.lang, disabledSet);
+    const linkRow: Button[] = [];
+    if (contact.mapsUrl) linkRow.push({ text: t.openMaps, url: contact.mapsUrl });
+    if (contact.adminUrl) linkRow.push({ text: t.contactAdminBtn, url: contact.adminUrl });
+    await editWizard(d, q.chat_id, q.message_id, `${clientInfoText(pub.settings, user.lang, contact, disabledSet)}\n\n${availability}`, {
       inline_keyboard: [
         [{ text: t.bookPc, callback_data: "c:book" }],
+        ...(linkRow.length ? [linkRow] : []),
         [{ text: t.mainMenu, callback_data: "c:menu" }],
       ],
     });
@@ -919,29 +991,16 @@ async function handleClientCallback(
 
   if (dataStr.startsWith("c:myview:")) {
     const bookingId = dataStr.slice("c:myview:".length);
-    const authorized = await readAuthorizedClientBooking(d.sheet, d.db, bookingId, user.id, d.env);
-    if (!authorized) return answer({ toast: t.unavailable });
-    await answer({});
-    const b = authorized.booking;
-    const details = clientConfirmDetails(
-      {
-        startAbs: b.start,
-        durationMin: b.end - b.start,
-        zone: b.zone || t.zoneGeneral,
-        pcs: b.pcs,
-        name: b.name,
-        contact: b.contact || "—",
-      },
-      authorized.settings.pcList,
-      user.lang,
-    );
-    await editWizard(d, q.chat_id, q.message_id, `${t.detailsTitle}\n\n${details}`, {
-      inline_keyboard: [
-        [{ text: t.cancelBooking, callback_data: `c:mycan:${b.id}` }],
-        [{ text: t.backToMy, callback_data: "c:my" }],
-      ],
-    });
-    return;
+    return showBookingDetailsCard(d, q.chat_id, q.message_id, user, bookingId, answer);
+  }
+
+  if (dataStr.startsWith("c:myres:")) {
+    const bookingId = dataStr.slice("c:myres:".length);
+    return startClientReschedule(d, q.chat_id, q.message_id, user, bookingId, answer);
+  }
+
+  if (dataStr.startsWith("c:rs:")) {
+    return onRescheduleCallback(d, q, user, dataStr, answer);
   }
 
   if (dataStr.startsWith("c:mycan:")) {
@@ -1059,8 +1118,11 @@ async function handleClientCallback(
     const daySerial = Number(dataStr.slice("c:d:".length));
     const settings = await loadSettings(d.sheet);
     const w = windowOf(settings.schedule, daySerial);
-    if (w.end <= w.start) {
+    if (!Number.isInteger(daySerial) || w.end <= w.start) {
       return answer({ toast: t.closedDay });
+    }
+    if (daySerial < businessDay(settings.schedule, nowMin(d))) {
+      return answer({ toast: t.pastDay });
     }
     await answer({});
     data.daySerial = daySerial;
@@ -1106,14 +1168,17 @@ async function handleClientCallback(
   if (dataStr === "c:more") {
     await answer({});
     const settings = await loadSettings(d.sheet);
+    const contact = await getClubContactInfo(d.db, d.env);
     const head = headerSummary(data, settings.pcList, user.lang);
+    const body = `${head}\n\n${t.moreTitle(MAX_CLIENT_PCS)}${contact.phone ? `\n\n📞 ${esc(contact.phone)}` : ""}`;
     await editWizard(
       d,
       q.chat_id,
       q.message_id,
-      `${head}\n\n${t.moreTitle(MAX_CLIENT_PCS)}`,
+      body,
       {
         inline_keyboard: [
+          ...(contact.adminUrl ? [[{ text: t.contactAdminBtn, url: contact.adminUrl }]] : []),
           [
             { text: t.upToMax(MAX_CLIENT_PCS), callback_data: "c:back" },
             { text: t.home, callback_data: "c:menu" },
@@ -1133,8 +1198,8 @@ async function handleClientCallback(
 
   if (dataStr.startsWith("c:pc:")) {
     const pc = Number(dataStr.slice("c:pc:".length));
-    const settings = await loadSettings(d.sheet);
-    const zPcs = zonePCs(settings.pcList, settings.zones, data.zone!);
+    const [settings, disabled] = await Promise.all([loadSettings(d.sheet), getDisabledPcSet(d.db)]);
+    const zPcs = activeZonePcs(settings, data.zone!, disabled);
     if (!zPcs.includes(pc)) return answer({ toast: t.badPc });
     const picked = new Set(data.pickedPcs ?? []);
     if (picked.has(pc)) {
@@ -1176,7 +1241,7 @@ async function handleClientCallback(
   if (dataStr.startsWith("c:dur:")) {
     const minutes = Number(dataStr.slice("c:dur:".length));
     const pub = await readPublicSnapshot(d.sheet);
-    const zPcs = zonePCs(pub.settings.pcList, pub.settings.zones, data.zone!);
+    const zPcs = activeZonePcs(pub.settings, data.zone!, pub.disabledPcs);
     const pcs = allocateContiguousPCs({
       zonePcs: zPcs,
       count: data.count!,
@@ -1204,6 +1269,19 @@ async function handleClientCallback(
   }
 
   // Крок 5: Ім'я
+  if (dataStr === "c:nm:saved") {
+    const profile = await getClientProfile(d.db, user.id);
+    if (!profile?.name.trim()) return answer({ toast: t.enterNameManually });
+    await answer({});
+    data.name = profile.name.trim().slice(0, 60);
+    const settings = await loadSettings(d.sheet);
+    if (data.editing && data.contact) {
+      data.editing = false;
+      return showConfirmStep(d, q.chat_id, q.message_id, user, data, settings);
+    }
+    return showContactStep(d, q.chat_id, q.message_id, user, data, settings);
+  }
+
   if (dataStr === "c:nm:tg") {
     const tgName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
     if (!tgName) return answer({ toast: t.enterNameManually });
@@ -1234,6 +1312,19 @@ async function handleClientCallback(
   }
 
   // Крок 6: Контакт
+  if (dataStr === "c:ct:saved") {
+    const profile = await getClientProfile(d.db, user.id);
+    if (!profile?.phone.trim()) return answer({ toast: t.phoneRequired });
+    await answer({});
+    await cleanupPhonePrompt(d, q.chat_id, data);
+    const phone = profile.phone.trim().slice(0, 30);
+    data.savedPhone = phone;
+    data.contact = user.username ? `@${user.username}, ${phone}` : phone;
+    data.editing = false;
+    const settings = await loadSettings(d.sheet);
+    return showConfirmStep(d, q.chat_id, q.message_id, user, data, settings);
+  }
+
   if (dataStr === "c:ct:skip") {
     if (!user.username) return answer({ toast: t.phoneRequired });
     await answer({});
@@ -1349,6 +1440,7 @@ export async function onClientText(
   }
   await cleanupPhonePrompt(d, msg.chat_id, data);
   const phone = raw.slice(0, 30);
+  data.savedPhone = phone;
   data.contact = user.username ? `@${user.username}, ${phone}` : phone;
   data.editing = false;
   return showConfirmStep(d, msg.chat_id, session.message_id, user, data, settings);
@@ -1367,8 +1459,394 @@ export async function onClientContact(
   await cleanupPhonePrompt(d, msg.chat_id, data);
   const raw = msg.phone_number.trim();
   const phone = raw.startsWith("+") ? raw : `+${raw}`;
+  data.savedPhone = phone;
   data.contact = user.username ? `@${user.username}, ${phone}` : phone;
   data.editing = false;
   const settings = await loadSettings(d.sheet);
   await showConfirmStep(d, msg.chat_id, session.message_id, user, data, settings);
+}
+
+/* ───────────── самостійне перенесення часу клієнтом ───────────── */
+
+async function showBookingDetailsCard(
+  d: Deps,
+  chatId: number,
+  msgId: number,
+  user: U,
+  bookingId: string,
+  answer: Answer,
+) {
+  const t = tr(user.lang);
+  const authorized = await readAuthorizedClientBooking(d.sheet, d.db, bookingId, user.id, d.env);
+  if (!authorized) return answer({ toast: t.unavailable });
+  await answer({});
+  const b = authorized.booking;
+  const details = clientConfirmDetails(
+    {
+      startAbs: b.start,
+      durationMin: b.end - b.start,
+      zone: b.zone || t.zoneGeneral,
+      pcs: b.pcs,
+      name: b.name,
+      contact: b.contact || "—",
+    },
+    authorized.settings.pcList,
+    user.lang,
+  );
+  const rows: Button[][] = [];
+  if (b.end > nowMin(d)) rows.push([{ text: t.rescheduleBtn, callback_data: `c:myres:${b.id}` }]);
+  rows.push([{ text: t.cancelBooking, callback_data: `c:mycan:${b.id}` }]);
+  rows.push([{ text: t.backToMy, callback_data: "c:my" }]);
+  await editWizard(d, chatId, msgId, `${t.detailsTitle}\n\n${details}`, { inline_keyboard: rows });
+}
+
+async function startClientReschedule(
+  d: Deps,
+  chatId: number,
+  msgId: number,
+  user: U,
+  bookingId: string,
+  answer: Answer,
+) {
+  const t = tr(user.lang);
+  const authorized = await readAuthorizedClientBooking(d.sheet, d.db, bookingId, user.id, d.env);
+  if (!authorized) return answer({ toast: t.unavailable });
+  const b = authorized.booking;
+  if (b.start - nowMin(d) < RESCHEDULE_CUTOFF_MIN) {
+    return answer({ toast: t.rescheduleTooLate(RESCHEDULE_CUTOFF_MIN), alert: true });
+  }
+  const disabled = await getDisabledPcSet(d.db);
+  if (b.pcs.some((pc) => disabled.has(pc))) {
+    return answer({ toast: t.pcUnavailable, alert: true });
+  }
+  await answer({});
+  const existing = await getClientSession(d.db, user.id);
+  if (existing) {
+    await cleanupPhonePrompt(d, chatId, JSON.parse(existing.data) as ClientWizardData);
+    await clearClientSession(d.db, user.id);
+  }
+  const data: ClientWizardData = {
+    rescheduleId: b.id,
+    zone: b.zone || t.zoneGeneral,
+    pcs: b.pcs,
+    preferredPcs: b.pcs,
+    count: b.pcs.length,
+    name: b.name,
+    contact: b.contact || "—",
+  };
+  await showRsDateStep(d, chatId, msgId, user, data, authorized.settings);
+}
+
+async function showRsDateStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, settings: Settings) {
+  const t = tr(user.lang);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "rs_date", data });
+  const cur = nowMin(d);
+  const bizToday = businessDay(settings.schedule, cur);
+  const calToday = zonedNow(tz(d), now(d)).serial;
+  const head = `💻 ${pcsLabel(data.pcs!, settings.pcList, user.lang)}`;
+  await editWizard(
+    d,
+    chatId,
+    msgId,
+    `${head}\n\n${t.rescheduleDateTitle}`,
+    clientDateKeyboard(bizToday, calToday, settings.schedule, "c:rs", [], user.lang),
+  );
+}
+
+async function showRsTimeStep(
+  d: Deps,
+  chatId: number,
+  msgId: number,
+  user: U,
+  data: ClientWizardData,
+  pub: PublicSnapshot,
+  customNotice?: string,
+) {
+  const t = tr(user.lang);
+  const disabledSet = new Set(pub.disabledPcs ?? []);
+  if (data.pcs!.some((pc) => disabledSet.has(pc))) {
+    await editWizard(d, chatId, msgId, t.pcUnavailable, {
+      inline_keyboard: [[{ text: t.backToMy, callback_data: "c:my" }]],
+    });
+    return;
+  }
+  const zPcs = activeZonePcs(pub.settings, data.zone!, disabledSet);
+  const pool = data.pcs!.every((pc) => zPcs.includes(pc)) ? zPcs : data.pcs!;
+  const slots = findAvailableStartTimes({
+    daySerial: data.daySerial!,
+    schedule: pub.settings.schedule,
+    zonePcs: pool,
+    count: data.pcs!.length,
+    bookings: pub.busySlots,
+    nowAbs: nowMin(d),
+    stepMinutes: 60,
+    minDurationMinutes: 60,
+    preferredPcs: data.pcs,
+  });
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "rs_time", data });
+  const head = `📅 ${dateLabel(data.daySerial!, user.lang)} · ${pcsLabel(data.pcs!, pub.settings.pcList, user.lang)}`;
+  if (!slots.length) {
+    await editWizard(d, chatId, msgId, `${head}\n\n😔 ${customNotice ?? t.noHours}`, {
+      inline_keyboard: [
+        [
+          { text: t.back, callback_data: "c:rs:back" },
+          { text: t.cancel, callback_data: "c:rs:cancel" },
+        ],
+      ],
+    });
+    return;
+  }
+  await editWizard(d, chatId, msgId, `${head}\n\n${customNotice ?? t.rescheduleTimeTitle}`, clientTimeKeyboard(slots, data.daySerial!, "c:rs", user.lang));
+}
+
+async function showRsDurationStep(d: Deps, chatId: number, msgId: number, user: U, data: ClientWizardData, pub: PublicSnapshot) {
+  const t = tr(user.lang);
+  const disabledSet = new Set(pub.disabledPcs ?? []);
+  const zPcs = activeZonePcs(pub.settings, data.zone!, disabledSet);
+  const pool = data.pcs!.every((pc) => zPcs.includes(pc)) ? zPcs : data.pcs!;
+  const options = findAvailableDurations({
+    startAbs: data.startAbs!,
+    schedule: pub.settings.schedule,
+    zonePcs: pool,
+    count: data.pcs!.length,
+    bookings: pub.busySlots,
+    preferredPcs: data.pcs,
+  });
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "rs_duration", data });
+  const head = `📅 ${dateLabel(data.daySerial!, user.lang)} · 🕒 ${formatHHMM(data.startAbs!)} · ${pcsLabel(data.pcs!, pub.settings.pcList, user.lang)}`;
+  if (!options.length) {
+    await editWizard(d, chatId, msgId, `${head}\n\n${t.noSlotsFromTime}`, {
+      inline_keyboard: [
+        [
+          { text: t.back, callback_data: "c:rs:back" },
+          { text: t.cancel, callback_data: "c:rs:cancel" },
+        ],
+      ],
+    });
+    return;
+  }
+  await editWizard(d, chatId, msgId, `${head}\n\n${t.rescheduleDurTitle}`, clientDurationKeyboard(options, "c:rs", user.lang));
+}
+
+async function showRsConfirmStep(
+  d: Deps,
+  chatId: number,
+  msgId: number,
+  user: U,
+  data: ClientWizardData,
+  oldBooking: { start: number; end: number },
+  settings: Settings,
+) {
+  const t = tr(user.lang);
+  await saveClientSession(d.db, { user_id: user.id, message_id: msgId, step: "rs_confirm", data });
+  const fmtSpan = (s: number, e: number) =>
+    `${dateLabel(Math.floor(s / MIN_PER_DAY), user.lang)} · ${formatHHMM(s)}–${e % MIN_PER_DAY === 0 ? "24:00" : formatHHMM(e)}`;
+  const newEnd = data.startAbs! + data.durationMin!;
+  const text = [
+    t.rescheduleConfirmTitle,
+    "",
+    `💻 <b>${t.hPcs}:</b> ${pcsLabel(data.pcs!, settings.pcList, user.lang)}`,
+    `${t.wasLabel}: ${fmtSpan(oldBooking.start, oldBooking.end)}`,
+    `${t.nowLabel}: <b>${fmtSpan(data.startAbs!, newEnd)}</b> (${durationLabel(data.durationMin!, user.lang)})`,
+  ].join("\n");
+  await editWizard(d, chatId, msgId, text, {
+    inline_keyboard: [
+      [{ text: t.rescheduleConfirmBtn, callback_data: "c:rs:ok" }],
+      [
+        { text: t.back, callback_data: "c:rs:back" },
+        { text: t.cancel, callback_data: "c:rs:cancel" },
+      ],
+    ],
+  });
+}
+
+async function onRescheduleCallback(
+  d: Deps,
+  q: { chat_id: number; message_id: number },
+  user: ClientUser,
+  dataStr: string,
+  answer: Answer,
+): Promise<void> {
+  const t = tr(user.lang);
+  const session = await getClientSession(d.db, user.id);
+  const data = session ? (JSON.parse(session.data) as ClientWizardData) : null;
+  if (!session || !data?.rescheduleId || (session.message_id !== null && session.message_id !== q.message_id)) {
+    return answer({ toast: t.staleForm });
+  }
+  const bookingId = data.rescheduleId;
+
+  if (dataStr === "c:rs:menu" || dataStr === "c:rs:cancel") {
+    await clearClientSession(d.db, user.id);
+    return showBookingDetailsCard(d, q.chat_id, q.message_id, user, bookingId, answer);
+  }
+
+  if (dataStr === "c:rs:back") {
+    await answer({});
+    if (session.step === "rs_time") {
+      return showRsDateStep(d, q.chat_id, q.message_id, user, data, await loadSettings(d.sheet));
+    }
+    if (session.step === "rs_duration") {
+      const pub = await readPublicSnapshot(d.sheet, bookingId);
+      return showRsTimeStep(d, q.chat_id, q.message_id, user, data, pub);
+    }
+    if (session.step === "rs_confirm") {
+      const pub = await readPublicSnapshot(d.sheet, bookingId);
+      return showRsDurationStep(d, q.chat_id, q.message_id, user, data, pub);
+    }
+    await clearClientSession(d.db, user.id);
+    return showBookingDetailsCard(d, q.chat_id, q.message_id, user, bookingId, async () => {});
+  }
+
+  if (dataStr.startsWith("c:rs:d:")) {
+    const daySerial = Number(dataStr.slice("c:rs:d:".length));
+    const pub = await readPublicSnapshot(d.sheet, bookingId);
+    const w = windowOf(pub.settings.schedule, daySerial);
+    if (!Number.isInteger(daySerial) || w.end <= w.start) return answer({ toast: t.closedDay });
+    if (daySerial < businessDay(pub.settings.schedule, nowMin(d))) return answer({ toast: t.pastDay });
+    await answer({ toast: t.searching });
+    data.daySerial = daySerial;
+    data.startAbs = undefined;
+    data.durationMin = undefined;
+    return showRsTimeStep(d, q.chat_id, q.message_id, user, data, pub);
+  }
+
+  if (dataStr.startsWith("c:rs:t:")) {
+    const startAbs = Number(dataStr.slice("c:rs:t:".length));
+    if (!Number.isFinite(startAbs)) return answer({ toast: t.badTime });
+    await answer({});
+    data.startAbs = startAbs;
+    data.durationMin = undefined;
+    const pub = await readPublicSnapshot(d.sheet, bookingId);
+    return showRsDurationStep(d, q.chat_id, q.message_id, user, data, pub);
+  }
+
+  if (dataStr.startsWith("c:rs:dur:")) {
+    const minutes = Number(dataStr.slice("c:rs:dur:".length));
+    const auth = await readAuthorizedClientBooking(d.sheet, d.db, bookingId, user.id, d.env);
+    if (!auth) {
+      await clearClientSession(d.db, user.id);
+      return answer({ toast: t.unavailable });
+    }
+    const pub = await readPublicSnapshot(d.sheet, bookingId);
+    const disabledSet = new Set(pub.disabledPcs ?? []);
+    if (auth.booking.pcs.some((pc) => disabledSet.has(pc))) {
+      await clearClientSession(d.db, user.id);
+      return answer({ toast: t.pcUnavailable, alert: true });
+    }
+    const pcs = allocateContiguousPCs({
+      zonePcs: auth.booking.pcs,
+      count: auth.booking.pcs.length,
+      start: data.startAbs!,
+      end: data.startAbs! + minutes,
+      bookings: pub.busySlots,
+      preferredPcs: auth.booking.pcs,
+    });
+    if (!pcs) {
+      await answer({ toast: t.justTakenToast });
+      return showRsTimeStep(d, q.chat_id, q.message_id, user, data, pub, t.durationTaken);
+    }
+    await answer({});
+    data.durationMin = minutes;
+    data.pcs = pcs;
+    return showRsConfirmStep(d, q.chat_id, q.message_id, user, data, auth.booking, pub.settings);
+  }
+
+  if (dataStr === "c:rs:ok") {
+    if (!(await transitionClientSession(d.db, user.id, "rs_confirm", "rs_saving"))) {
+      return answer({ toast: t.processing });
+    }
+    const auth = await readAuthorizedClientBooking(d.sheet, d.db, bookingId, user.id, d.env);
+    if (!auth) {
+      await clearClientSession(d.db, user.id);
+      return answer({ toast: t.unavailable });
+    }
+    if (auth.booking.start - nowMin(d) < RESCHEDULE_CUTOFF_MIN) {
+      await clearClientSession(d.db, user.id);
+      return answer({ toast: t.rescheduleTooLate(RESCHEDULE_CUTOFF_MIN), alert: true });
+    }
+    await answer({ toast: t.writingToast });
+    const newStart = data.startAbs!;
+    const newEnd = newStart + data.durationMin!;
+    try {
+      await changeBooking(
+        d.sheet,
+        bookingId,
+        auth.settings,
+        (cur) => ({ ...cur, ...intervalToBookingTime(newStart, newEnd) }),
+        { rejectDisabledPcs: true },
+      );
+    } catch (err) {
+      if (err instanceof BookingOverlapError) {
+        const pub = await readPublicSnapshot(d.sheet, bookingId);
+        return showRsTimeStep(d, q.chat_id, q.message_id, user, data, pub, t.rescheduleConflict);
+      }
+      if (err instanceof PcDisabledError) {
+        await clearClientSession(d.db, user.id);
+        await editWizard(d, q.chat_id, q.message_id, t.pcUnavailable, {
+          inline_keyboard: [[{ text: t.backToMy, callback_data: "c:my" }]],
+        });
+        return;
+      }
+      if (err instanceof BookingOutOfHoursError) {
+        await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "rs_confirm", data });
+        await editWizard(d, q.chat_id, q.message_id, `⚠️ ${t.outOfHours}`, {
+          inline_keyboard: [
+            [
+              { text: t.back, callback_data: "c:rs:back" },
+              { text: t.cancel, callback_data: "c:rs:cancel" },
+            ],
+          ],
+        });
+        return;
+      }
+      if (err instanceof BookingMissingError) {
+        await clearClientSession(d.db, user.id);
+        await editWizard(d, q.chat_id, q.message_id, t.unavailable, {
+          inline_keyboard: [[{ text: t.backToMy, callback_data: "c:my" }]],
+        });
+        return;
+      }
+      await saveClientSession(d.db, { user_id: user.id, message_id: q.message_id, step: "rs_confirm", data });
+      await editWizard(d, q.chat_id, q.message_id, `⚠️ ${err instanceof LockBusyError ? t.lockBusy : t.writeFailed}`, {
+        inline_keyboard: [
+          [{ text: t.rescheduleConfirmBtn, callback_data: "c:rs:ok" }],
+          [{ text: t.backToMy, callback_data: "c:rs:cancel" }],
+        ],
+      });
+      return;
+    }
+
+    await clearClientSession(d.db, user.id);
+    await audit(d.db, {
+      user_id: user.id,
+      user_name: user.displayName,
+      action: "client_reschedule",
+      card_id: bookingId,
+      details: { oldStart: auth.booking.start, oldEnd: auth.booking.end, newStart, newEnd },
+    });
+    const details = clientConfirmDetails(
+      {
+        startAbs: newStart,
+        durationMin: newEnd - newStart,
+        zone: auth.booking.zone || t.zoneGeneral,
+        pcs: auth.booking.pcs,
+        name: auth.booking.name,
+        contact: auth.booking.contact || "—",
+      },
+      auth.settings.pcList,
+      user.lang,
+    );
+    await notifyAdmins(
+      d,
+      adminClientRescheduledText(
+        { oldStart: auth.booking.start, oldEnd: auth.booking.end, newStart, newEnd, pcs: auth.booking.pcs, name: auth.booking.name },
+        auth.settings.pcList,
+      ),
+      openInBotKeyboard(d, "🔎 Відкрити бронь", `bk_${bookingId}`),
+    );
+    await editWizard(d, q.chat_id, q.message_id, `${t.rescheduleDone}\n\n${details}`, doneKeyboard(t));
+    return;
+  }
+
+  await answer({});
 }

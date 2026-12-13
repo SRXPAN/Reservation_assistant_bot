@@ -23,6 +23,11 @@ ADMIN_IDS = "566646499, 538783585, 1060385117"
 ADMIN_CHAT_ID = "-1004496250602"
 # Гілка форуму в адмін-чаті (message_thread_id); порожньо — General або звичайна група.
 ADMIN_THREAD_ID = ""
+# Контакти та адреса клубу для клієнтів (кнопки «Адреса та графік», «Написати адміну», «Відкрити карту»).
+CLUB_ADDRESS = "Starowiślna 95, 31-052 Kraków"
+CLUB_MAPS_URL = "https://maps.app.goo.gl/GE4taahQEkWDtXXa9"
+CLUB_PHONE = "+48515588475"
+ADMIN_CONTACT = ""
 TZ = "Europe/Warsaw"
 SHEET_ID = "1ZTh4vIN7AEc49d4y3xXlZjB3TpM2VIuYxyh7_N2pvKc"
 # JSON із відповіді getMe — заповнюється після /setup, щоб не викликати getMe на кожен запит.

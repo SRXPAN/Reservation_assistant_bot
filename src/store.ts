@@ -1,7 +1,7 @@
 // Доступ до таблиць D1: прив'язка гілки, ForceReply-запити, журнал, броні й сесії клієнтів, кроки адміна.
 
 import { isAdminAsync } from "./admins";
-import type { Env } from "./config";
+import { clubContactInfo, type ClubContactInfo, type Env } from "./config";
 
 /** Довільне значення в kv (JSON). */
 export async function kvGet<T>(db: D1Database, key: string): Promise<T | null> {
@@ -238,3 +238,106 @@ export async function saveAdminDraft(db: D1Database, userId: number, messageId: 
 export async function clearAdminDraft(db: D1Database, userId: number): Promise<void> {
   await db.prepare("DELETE FROM admin_drafts WHERE user_id = ?1").bind(userId).run();
 }
+
+/* ───────────── профіль клієнта (запам'ятовування імені та телефону) ───────────── */
+
+export interface ClientProfile {
+  name: string;
+  phone: string;
+}
+
+export async function getClientProfile(db: D1Database, tgId: number): Promise<ClientProfile | null> {
+  const row = await db
+    .prepare("SELECT name, phone FROM client_profiles WHERE tg_id = ?1")
+    .bind(tgId)
+    .first<ClientProfile>();
+  return row ? { name: row.name, phone: row.phone } : null;
+}
+
+export async function saveClientProfile(
+  db: D1Database,
+  tgId: number,
+  patch: { name?: string; phone?: string },
+): Promise<void> {
+  const existing = await getClientProfile(db, tgId);
+  const name = (patch.name ?? existing?.name ?? "").trim();
+  const phone = (patch.phone ?? existing?.phone ?? "").trim();
+  if (!name && !phone) return;
+  await db
+    .prepare(
+      `INSERT INTO client_profiles (tg_id, name, phone, updated_at) VALUES (?1, ?2, ?3, datetime('now'))
+       ON CONFLICT (tg_id) DO UPDATE SET name = excluded.name, phone = excluded.phone, updated_at = datetime('now')`,
+    )
+    .bind(tgId, name, phone)
+    .run();
+}
+
+/* ───────────── вимкнені (зламані) ПК ───────────── */
+
+export interface DisabledPc {
+  pc: number;
+  reason: string;
+  updated_by: number | null;
+  updated_at: string;
+}
+
+export async function listDisabledPcs(db: D1Database): Promise<DisabledPc[]> {
+  try {
+    const res = await db.prepare("SELECT pc, reason, updated_by, updated_at FROM disabled_pcs ORDER BY pc").all<DisabledPc>();
+    return res.results;
+  } catch {
+    return [];
+  }
+}
+
+export async function getDisabledPcSet(db: D1Database): Promise<Set<number>> {
+  const rows = await listDisabledPcs(db);
+  return new Set(rows.map((r) => r.pc));
+}
+
+export async function setPcDisabled(db: D1Database, pc: number, disabled: boolean, by: number, reason = ""): Promise<void> {
+  if (disabled) {
+    await db
+      .prepare(
+        `INSERT INTO disabled_pcs (pc, reason, updated_by, updated_at) VALUES (?1, ?2, ?3, datetime('now'))
+         ON CONFLICT (pc) DO UPDATE SET reason = excluded.reason, updated_by = excluded.updated_by, updated_at = datetime('now')`,
+      )
+      .bind(pc, reason.trim(), by)
+      .run();
+  } else {
+    await db.prepare("DELETE FROM disabled_pcs WHERE pc = ?1").bind(pc).run();
+  }
+}
+
+/* ───────────── контакти та адреса клубу (D1 + фолбек на wrangler.toml) ───────────── */
+
+const CLUB_CONTACT_KEY = "club_contact";
+
+export type ClubContactField = "address" | "mapsUrl" | "phone" | "adminContact";
+
+export interface ClubContactRaw {
+  address?: string;
+  mapsUrl?: string;
+  phone?: string;
+  adminContact?: string;
+}
+
+export async function getClubContactInfo(
+  db: D1Database,
+  env: Pick<Env, "CLUB_ADDRESS" | "CLUB_MAPS_URL" | "CLUB_PHONE" | "ADMIN_CONTACT">,
+): Promise<ClubContactInfo> {
+  const saved = (await kvGet<ClubContactRaw>(db, CLUB_CONTACT_KEY)) ?? {};
+  return clubContactInfo({
+    CLUB_ADDRESS: saved.address !== undefined ? saved.address : env.CLUB_ADDRESS,
+    CLUB_MAPS_URL: saved.mapsUrl !== undefined ? saved.mapsUrl : env.CLUB_MAPS_URL,
+    CLUB_PHONE: saved.phone !== undefined ? saved.phone : env.CLUB_PHONE,
+    ADMIN_CONTACT: saved.adminContact !== undefined ? saved.adminContact : env.ADMIN_CONTACT,
+  });
+}
+
+export async function saveClubContactField(db: D1Database, field: ClubContactField, value: string): Promise<void> {
+  const saved = (await kvGet<ClubContactRaw>(db, CLUB_CONTACT_KEY)) ?? {};
+  saved[field] = value.trim();
+  await kvSet(db, CLUB_CONTACT_KEY, saved);
+}
+

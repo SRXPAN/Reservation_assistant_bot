@@ -308,13 +308,18 @@ describe("публічна гілка: лише кнопка переходу в
     expect(panel.payload.chat_id).toBe(ADMIN_CHAT);
     expect(panel.payload.text).toContain("Панель адміністратора");
     expect(panel.payload.text).not.toContain("Андрій");
-    expect(buttons(panel)).toEqual(["https://t.me/res_bot?start=admin", SHEET_URL]);
+    expect(buttons(panel)).toEqual(["https://t.me/res_bot?start=admin", SHEET_URL, "https://t.me/res_bot?start=cfg"]);
     expect(last("pinChatMessage").payload).toMatchObject({ chat_id: ADMIN_CHAT, message_id: panel.payload._message_id });
     // Повторний /start оновлює ту саму панель.
     calls = [];
     await send("/start", { from: OWNER, chat: adminChat, thread: null });
     expect(last("editMessageText").payload).toMatchObject({ chat_id: ADMIN_CHAT, message_id: panel.payload._message_id });
     expect(calls.some((c) => c.method === "sendMessage")).toBe(false);
+    // /settings в адмін-чаті показує контакти та кнопку переходу в налаштування.
+    calls = [];
+    await send("/settings", { from: ADMIN, chat: adminChat, thread: null });
+    expect(last("sendMessage").payload.text).toContain("Контакти та адреса клубу");
+    expect(buttons(last("sendMessage"))).toEqual(["https://t.me/res_bot?start=cfg"]);
     // Не-власник в адмін-чаті — лише редирект у ЛС.
     calls = [];
     await send("/start", { from: ADMIN, chat: adminChat, thread: null });

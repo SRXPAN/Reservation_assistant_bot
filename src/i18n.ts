@@ -221,8 +221,30 @@ const uk = {
 
   // Від адміністратора
   changedByAdmin: "ℹ️ <b>Адміністратор змінив вашу бронь.</b> Нові дані:",
+  adminChangedDetail: (field: "date" | "time" | "pcs" | "name" | "contact", from: string, to: string) =>
+    `${{ date: "📅 Дата", time: "🕒 Час", pcs: "💻 ПК", name: "👤 Ім'я", contact: "📞 Контакт" }[field]}: ${from ? `${from} → ${to}` : to}`,
   cancelledByAdmin: "❌ <b>Вашу бронь скасовано адміністратором.</b>",
   contactClub: "Якщо це помилка — зв'яжіться з клубом.",
+
+  // Контакти клубу, профіль, вимкнені ПК та перенесення часу
+  hAddress: "Адреса",
+  hPhone: "Телефон",
+  openMaps: "🗺 Відкрити на карті",
+  contactAdminBtn: "💬 Написати адміну",
+  pcUnavailable: "⚠️ Частина або всі обрані ПК тимчасово вимкнені.",
+  pastDay: "Минула дата недоступна",
+  useSavedPhone: (phone: string) => `📱 Використати: ${phone}`,
+  rescheduleBtn: "🕒 Перенести час",
+  rescheduleTooLate: (min: number) => `⏳ Перенесення можливе не пізніше ніж за ${min} хв до початку. Зверніться до адміністратора.`,
+  rescheduleDateTitle: "🕒 <b>Перенесення броні · Оберіть нову дату</b>",
+  rescheduleTimeTitle: "🕒 <b>Перенесення броні · Оберіть новий час початку</b>",
+  rescheduleDurTitle: "🕒 <b>Перенесення броні · Оберіть тривалість</b>",
+  rescheduleConfirmTitle: "🕒 <b>Підтвердіть перенесення броні</b>",
+  rescheduleConfirmBtn: "✅ Підтвердити перенесення",
+  rescheduleDone: "✅ <b>Бронь перенесено!</b>",
+  rescheduleConflict: "⚠️ На цей час ці ПК вже зайняті. Оберіть інший час:",
+  wasLabel: "Було",
+  nowLabel: "Стане",
 };
 
 export type Dict = typeof uk;
@@ -376,8 +398,29 @@ const pl: Dict = {
   remConfirmed: (at) => `👍 Potwierdzono o ${at}! Czekamy na Ciebie.`,
 
   changedByAdmin: "ℹ️ <b>Administrator zmienił Twoją rezerwację.</b> Nowe dane:",
+  adminChangedDetail: (field, from, to) =>
+    `${{ date: "📅 Data", time: "🕒 Godzina", pcs: "💻 PC", name: "👤 Imię", contact: "📞 Kontakt" }[field]}: ${from ? `${from} → ${to}` : to}`,
   cancelledByAdmin: "❌ <b>Twoja rezerwacja została anulowana przez administratora.</b>",
   contactClub: "Jeśli to pomyłka — skontaktuj się z klubem.",
+
+  hAddress: "Adres",
+  hPhone: "Telefon",
+  openMaps: "🗺 Otwórz na mapie",
+  contactAdminBtn: "💬 Napisz do administratora",
+  pcUnavailable: "⚠️ Część lub wszystkie wybrane PC są tymczasowo niedostępne.",
+  pastDay: "Miniona data jest niedostępna",
+  useSavedPhone: (phone) => `📱 Użyj: ${phone}`,
+  rescheduleBtn: "🕒 Zmień termin",
+  rescheduleTooLate: (min) => `⏳ Zmiana terminu możliwa najpóźniej ${min} min przed startem. Skontaktuj się z administratorem.`,
+  rescheduleDateTitle: "🕒 <b>Zmiana terminu · Wybierz nową datę</b>",
+  rescheduleTimeTitle: "🕒 <b>Zmiana terminu · Wybierz nową godzinę</b>",
+  rescheduleDurTitle: "🕒 <b>Zmiana terminu · Wybierz czas trwania</b>",
+  rescheduleConfirmTitle: "🕒 <b>Potwierdź zmianę terminu</b>",
+  rescheduleConfirmBtn: "✅ Potwierdź zmianę",
+  rescheduleDone: "✅ <b>Termin rezerwacji zmieniony!</b>",
+  rescheduleConflict: "⚠️ W tym czasie te PC są już zajęte. Wybierz inną godzinę:",
+  wasLabel: "Było",
+  nowLabel: "Po zmianie",
 };
 
 const en: Dict = {
@@ -527,8 +570,29 @@ const en: Dict = {
   remConfirmed: (at) => `👍 Confirmed at ${at}! See you soon.`,
 
   changedByAdmin: "ℹ️ <b>The club staff changed your booking.</b> New details:",
+  adminChangedDetail: (field, from, to) =>
+    `${{ date: "📅 Date", time: "🕒 Time", pcs: "💻 PCs", name: "👤 Name", contact: "📞 Contact" }[field]}: ${from ? `${from} → ${to}` : to}`,
   cancelledByAdmin: "❌ <b>Your booking was cancelled by the club staff.</b>",
   contactClub: "If this is a mistake, please contact the club.",
+
+  hAddress: "Address",
+  hPhone: "Phone",
+  openMaps: "🗺 Open in Google Maps",
+  contactAdminBtn: "💬 Contact admin",
+  pcUnavailable: "⚠️ Some or all selected PCs are temporarily unavailable.",
+  pastDay: "Past dates are unavailable",
+  useSavedPhone: (phone) => `📱 Use: ${phone}`,
+  rescheduleBtn: "🕒 Reschedule",
+  rescheduleTooLate: (min) => `⏳ Rescheduling is allowed up to ${min} min before start. Please contact the staff.`,
+  rescheduleDateTitle: "🕒 <b>Reschedule booking · Choose a new date</b>",
+  rescheduleTimeTitle: "🕒 <b>Reschedule booking · Choose a new start time</b>",
+  rescheduleDurTitle: "🕒 <b>Reschedule booking · Choose duration</b>",
+  rescheduleConfirmTitle: "🕒 <b>Confirm new time</b>",
+  rescheduleConfirmBtn: "✅ Confirm reschedule",
+  rescheduleDone: "✅ <b>Booking rescheduled!</b>",
+  rescheduleConflict: "⚠️ These PCs are already taken at that time. Choose another time:",
+  wasLabel: "Before",
+  nowLabel: "New",
 };
 
 const ru: Dict = {
@@ -680,8 +744,29 @@ const ru: Dict = {
   remConfirmed: (at) => `👍 Подтверждено в ${at}! Ждём вас.`,
 
   changedByAdmin: "ℹ️ <b>Администратор изменил вашу бронь.</b> Новые данные:",
+  adminChangedDetail: (field, from, to) =>
+    `${{ date: "📅 Дата", time: "🕒 Время", pcs: "💻 ПК", name: "👤 Имя", contact: "📞 Контакт" }[field]}: ${from ? `${from} → ${to}` : to}`,
   cancelledByAdmin: "❌ <b>Ваша бронь отменена администратором.</b>",
   contactClub: "Если это ошибка — свяжитесь с клубом.",
+
+  hAddress: "Адрес",
+  hPhone: "Телефон",
+  openMaps: "🗺 Открыть на карте",
+  contactAdminBtn: "💬 Написать админу",
+  pcUnavailable: "⚠️ Часть или все выбранные ПК временно недоступны.",
+  pastDay: "Прошедшая дата недоступна",
+  useSavedPhone: (phone) => `📱 Использовать: ${phone}`,
+  rescheduleBtn: "🕒 Перенести время",
+  rescheduleTooLate: (min) => `⏳ Перенос возможен не позднее чем за ${min} мин до начала. Обратитесь к администратору.`,
+  rescheduleDateTitle: "🕒 <b>Перенос брони · Выберите новую дату</b>",
+  rescheduleTimeTitle: "🕒 <b>Перенос брони · Выберите новое время начала</b>",
+  rescheduleDurTitle: "🕒 <b>Перенос брони · Выберите длительность</b>",
+  rescheduleConfirmTitle: "🕒 <b>Подтвердите перенос брони</b>",
+  rescheduleConfirmBtn: "✅ Подтвердить перенос",
+  rescheduleDone: "✅ <b>Бронь перенесена!</b>",
+  rescheduleConflict: "⚠️ На это время эти ПК уже заняты. Выберите другое время:",
+  wasLabel: "Было",
+  nowLabel: "Станет",
 };
 
 const DICTS: Record<Lang, Dict> = { uk, pl, en, ru };

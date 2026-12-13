@@ -106,12 +106,69 @@ export function countLabel(n: number): string {
   return `${n} ${word}`;
 }
 
+/** «🟢 Вільні ПК зараз» для адміна: показує які саме ПК вільні зараз і до котрої години (або до закриття). */
+export function freeNowView(
+  entries: Entry[],
+  s: ViewSettings & { zones?: Record<number, string> },
+  now: number,
+  disabledPcs: ReadonlySet<number> = new Set(),
+): string {
+  const win = openWindowAt(s.schedule, now);
+  if (!win) {
+    let next: number | null = null;
+    for (let day = Math.floor(now / MIN_PER_DAY); day <= Math.floor(now / MIN_PER_DAY) + 7 && next === null; day++) {
+      const w = windowOf(s.schedule, day);
+      if (w.end > w.start && w.start > now) next = w.start;
+    }
+    return `🔒 <b>Клуб зараз зачинений.</b>${next !== null ? ` Відкриття: ${dayTitle(Math.floor(next / MIN_PER_DAY))} о ${formatHHMM(next)}.` : ""}`;
+  }
+
+  const busyUntil = new Map<number, number>();
+  const nextBusy = new Map<number, number>();
+  for (const e of entries) {
+    if (e.start <= now && e.end > now) {
+      for (const pc of e.pcs) busyUntil.set(pc, Math.max(busyUntil.get(pc) ?? 0, e.end));
+    } else if (e.start > now && e.start < win.end) {
+      for (const pc of e.pcs) nextBusy.set(pc, Math.min(nextBusy.get(pc) ?? Infinity, e.start));
+    }
+  }
+
+  const active = s.pcList.filter((pc) => !disabledPcs.has(pc));
+  const freeAll = active.filter((pc) => !busyUntil.has(pc));
+  const head = `🟢 <b>Вільні ПК зараз · ${formatHHMM(now)}</b> (${freeAll.length} з ${active.length})`;
+  const lines = [head];
+
+  const describeFree = (pc: number) => {
+    const until = nextBusy.get(pc);
+    return until !== undefined ? `${pc} (до ${formatHHMM(until)})` : `${pc} (до закриття)`;
+  };
+
+  const zones = s.zones ? availableZones(active, s.zones) : [];
+  if (zones.length && s.zones) {
+    for (const z of zones) {
+      const zPcs = zonePCs(active, s.zones, z);
+      const free = zPcs.filter((pc) => !busyUntil.has(pc));
+      lines.push("");
+      lines.push(`<b>${esc(z)}</b> (${free.length}/${zPcs.length}):`);
+      lines.push(free.length ? `• Вільні: ${free.map(describeFree).join(", ")}` : "• Всі зайняті");
+    }
+  } else {
+    lines.push("");
+    lines.push(freeAll.length ? `• Вільні: ${freeAll.map(describeFree).join(", ")}` : "• Усі активні ПК зараз зайняті");
+  }
+
+  const disabledList = s.pcList.filter((pc) => disabledPcs.has(pc));
+  if (disabledList.length) lines.push("", `⚠️ Вимкнено (недоступні): ПК ${disabledList.join(", ")}`);
+  return lines.join("\n");
+}
+
 /** Публічний статус доступності зараз (виключно `PublicSlotSummary` — без імен, телефонів чи приміток). */
 export function publicAvailabilityView(
   busySlots: readonly PublicSlotSummary[],
   s: ViewSettings & { zones: Record<number, string> },
   now: number,
   lang: Lang = "uk",
+  disabledPcs: ReadonlySet<number> = new Set(),
 ): string {
   const t = tr(lang);
   const title = (serial: number) => {
@@ -136,15 +193,16 @@ export function publicAvailabilityView(
     }
   }
 
-  const zones = availableZones(s.pcList, s.zones);
+  const activePcs = disabledPcs.size ? s.pcList.filter((pc) => !disabledPcs.has(pc)) : s.pcList;
+  const zones = availableZones(activePcs, s.zones);
   const lines = [`${t.freeNowTitle} · ${title(Math.floor(now / MIN_PER_DAY))} ${formatHHMM(now)}`];
   if (!zones.length) {
-    const free = s.pcList.filter((pc) => !busyNow.has(pc)).length;
-    lines.push(`• ${t.freeTotal(free, s.pcList.length)}`);
+    const free = activePcs.filter((pc) => !busyNow.has(pc)).length;
+    lines.push(`• ${t.freeTotal(free, activePcs.length)}`);
     return lines.join("\n");
   }
   for (const z of zones) {
-    const zPcs = zonePCs(s.pcList, s.zones, z);
+    const zPcs = zonePCs(activePcs, s.zones, z);
     const free = zPcs.filter((pc) => !busyNow.has(pc)).length;
     lines.push(`• <b>${esc(z)}:</b> ${t.freeOf(free, zPcs.length)}`);
   }

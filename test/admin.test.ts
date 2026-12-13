@@ -160,10 +160,10 @@ describe("адмін-панель: меню, списки дня, картка �
     await dm("/admin");
     const menu = last("sendMessage");
     expect(menu.payload.text).toContain("Адмін-панель");
-    expect(buttons(menu)).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:find", "ap:new", "ap:blk", SHEET_URL, "ap:help"]);
+    expect(buttons(menu)).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:free", "ap:find", "ap:new", "ap:blk", "ap:pcs", "ap:cfg", SHEET_URL, "ap:help"]);
 
     await dm("/admin", { from: OWNER });
-    expect(buttons(last("sendMessage"))).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:find", "ap:new", "ap:blk", SHEET_URL, "ap:help", "ap:adm", "ap:health"]);
+    expect(buttons(last("sendMessage"))).toEqual(["ap:today", "ap:tomorrow", "ap:cal", "ap:free", "ap:find", "ap:new", "ap:blk", "ap:pcs", "ap:cfg", SHEET_URL, "ap:help", "ap:adm", "ap:health"]);
 
     await dm("/start");
     expect(buttons(last("sendMessage"))).toContain("ap:home");
@@ -307,6 +307,7 @@ describe("зміна броні з перевіркою накладок", () =>
     expect(rows().find((r) => r.botId === "R-client-1")).toMatchObject({ row: 12, date: SAT, from: 12 * 60 });
     const told = sentTo(CLIENT).at(-1)!;
     expect(told.payload.text).toContain("Адміністратор змінив вашу бронь");
+    expect(told.payload.text).toContain("📅 Дата: Пт 20.11.2026 → Сб 21.11.2026");
     expect(told.payload.text).toContain("Сб 21.11.2026");
     expect(screenText()).toContain("Клієнту надіслано повідомлення");
 
@@ -321,7 +322,7 @@ describe("зміна броні з перевіркою накладок", () =>
     await click("ape:pc:3", { msg: 50 });
     await click("ape:pcok", { msg: 50 });
     expect(rows().filter((r) => r.botId === "R-client-1")).toMatchObject([{ row: 12, pcB: 6, pcC: null }]);
-    expect(sentTo(CLIENT).at(-1)!.payload.text).toContain("ПК 6");
+    expect(sentTo(CLIENT).at(-1)!.payload.text).toContain("💻 ПК: ПК 3 → ПК 6");
   });
 
   it("ім'я і контакт — відповіддю (reply) на запит; картка оновлюється в тому ж повідомленні", async () => {
@@ -660,5 +661,101 @@ describe("сповіщення в адмін-чаті з кнопкою «Від
     expect(last("sendMessage").payload.text).toContain("Адмін-панель");
     await dm("/start admin", { from: NON_ADMIN });
     expect(last("sendMessage").payload.text).toContain("Вітаємо в комп'ютерному клубі");
+  });
+});
+
+describe("вільні ПК зараз, вимкнені ПК і контакти при скасуванні", () => {
+  it("🟢 Вільні ПК зараз показує вільні ПК зараз і приховані вимкнені ПК", async () => {
+    google.setRow(BOOKINGS, 15, sheetRow({ date: THU, b: 5, from: "18:00", to: "20:00", name: "Тест" }));
+    await click("ap:pct:29");
+    await click("ap:free");
+    expect(screenText()).toContain("🟢 <b>Вільні ПК зараз · 16:00</b> (28 з 28)");
+    expect(screenText()).toContain("<b>Regular</b>");
+    expect(screenText()).toContain("5 (до 18:00)");
+    expect(screenText()).toContain("⚠️ Вимкнено (недоступні): ПК 29");
+    expect(buttons()).toEqual(["ap:free", "ap:pcs", "ap:home"]);
+  });
+
+  it("🔧 Статус ПК: вимкнення ПК з активною бронню дає попередження та виключає ПК з нової броні/редагування", async () => {
+    await click("ap:pcs");
+    expect(screenText()).toContain("Статус ПК");
+    await click("ap:pct:5");
+    expect(toasts().at(-1)).toContain("ПК 5 вимкнено (є активні броні");
+    expect(screenText()).toContain("Увага:</b> на ПК 5 є активні броні");
+
+    // У новому бронюванні «➕ Нова бронь» ПК 5 недоступний
+    await click("ap:new", { msg: 300 });
+    await click(`aw:d:${SAT}`, { msg: 300 });
+    await click("aw:z:0", { msg: 300 });
+    await click("aw:pick", { msg: 300 });
+    expect(buttons()).not.toContain("aw:pc:5");
+
+    // Повернути ПК 5 в роботу
+    await click("ap:pct:5", { msg: 301 });
+    expect(toasts().at(-1)).toBe("ПК 5 увімкнено");
+    expect(screenText()).toContain("<b>ПК 5</b> повернено в роботу");
+  });
+
+  it("скасування броні клієнта з ADMIN_CONTACT додає кнопку «Написати адміну», а при збої доставки не каже «надіслано»", async () => {
+    env.ADMIN_CONTACT = "@club_adm";
+    await clientBooking(12, "R-cancel-1", { date: SAT, b: 3, from: "14:00", to: "16:00", name: "Тарас" });
+    await click("ap:cc:R-cancel-1");
+    expect(buttons(sentTo(CLIENT).at(-1)!)).toEqual(["c:my", "https://t.me/club_adm"]);
+    expect(screenText()).toContain("Клієнту надіслано повідомлення");
+
+    await clientBooking(13, "R-cancel-2", { date: SAT, b: 4, from: "14:00", to: "16:00", name: "Оля" });
+    unreachable.add(CLIENT);
+    await click("ap:cc:R-cancel-2", { msg: 55 });
+    expect(screenText()).toContain("Бронь скасовано.");
+    expect(screenText()).not.toContain("Клієнту надіслано повідомлення");
+  });
+
+  it("⚙️ Контакти клубу: адмін змінює адресу, карту, телефон та @admin, а клієнт бачить нові дані одразу", async () => {
+    env.CLUB_ADDRESS = "Стара адреса";
+    await click("ap:cfg", { msg: 77 });
+    expect(screenText()).toContain("Стара адреса");
+
+    // Редагуємо адресу
+    await click("ap:cfge:address", { msg: 77 });
+    await dm("Нова адреса, 25", { replyTo: msgId });
+    expect(screenText()).toContain("Контакти клубу оновлено");
+    expect(screenText()).toContain("Нова адреса, 25");
+
+    // Некоректний URL карти відхиляється, валідний зберігається
+    await click("ap:cfge:mapsUrl", { msg: 77 });
+    await dm("ftp://bad-url", { replyTo: msgId });
+    expect(screenText()).toContain("починатися з <code>https://</code>");
+    await click("ap:cfge:mapsUrl", { msg: 77 });
+    await dm("https://maps.google.com/?q=50.45,30.52", { replyTo: msgId });
+
+    // Новий телефон і новий адмін
+    await click("ap:cfge:phone", { msg: 77 });
+    await dm("+48 999 888 777", { replyTo: msgId });
+    await click("ap:cfge:adminContact", { msg: 77 });
+    await dm("@new_admin", { replyTo: msgId });
+
+    // Клієнт у ЛС бачить оновлені дані
+    await click("c:info", { from: NON_ADMIN, msg: 700 });
+    expect(screenText()).toContain("Нова адреса, 25");
+    expect(screenText()).toContain("+48 999 888 777");
+    expect(buttons()).toContain("https://maps.google.com/?q=50.45,30.52");
+    expect(buttons()).toContain("https://t.me/new_admin");
+
+    // Очищення поля через "-"
+    await click("ap:cfge:phone", { msg: 77 });
+    await dm("-", { replyTo: msgId });
+    await click("c:info", { from: NON_ADMIN, msg: 700 });
+    expect(screenText()).not.toContain("+48 999 888 777");
+
+    // Пряме посилання /start cfg та команда /settings
+    await dm("/start cfg");
+    expect(last("sendMessage").payload.text).toContain("Контакти та адреса клубу");
+    await dm("/start cfg", { from: NON_ADMIN });
+    expect(last("sendMessage").payload.text).toContain("Вітаємо в комп'ютерному клубі");
+    await dm("/settings");
+    expect(last("sendMessage").payload.text).toContain("Нова адреса, 25");
+    await dm("/settings", { from: NON_ADMIN });
+    expect(last("sendMessage").payload.text).toContain("лише адміністраторам");
+    expect((await recentAudit(env.DB)).some((a) => a.action === "admin_club_config")).toBe(true);
   });
 });
